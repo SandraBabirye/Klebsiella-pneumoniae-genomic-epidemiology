@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# =============================================================================
+# submit.slurm — one wrapper to run any stage under SLURM. Optional: the plain
+# bash pipeline runs fine without SLURM. Override resources on the CLI.
+#
+#   sbatch --job-name=checkm --cpus-per-task=32 --mem=64G \
+#          slurm/submit.slurm checkm
+#   sbatch slurm/submit.slurm all
+#
+# Suggested resources per stage (cpus / mem / time), in run order:
+#   download       10 / 50G / 06:00:00   mob_recon  16 / 32G / 24:00:00
+#   checkm         32 / 64G / 06:00:00   amrfinder  16 / 32G / 24:00:00
+#   filter_qc       4 /  8G / 00:30:00   bakta      16 / 32G / 24:00:00
+#   kleborate      64 / 32G / 12:00:00   panaroo    32 / 64G / 12:00:00
+#   clonal_groups   4 /  8G / 00:30:00   eggnog     32 / 80G / 24:00:00
+#   qc_analysis     4 / 16G / 01:00:00
+# kleborate/mob_recon/amrfinder/bakta loop over genomes one at a time. For
+# large sets, submit them as a SLURM array (one genome per task) or raise the
+# thread count. mob_recon/amrfinder/bakta only process the accessions in
+# Results/qc_analysis/qc_passed_accessions.txt once qc_analysis has run.
+# =============================================================================
+#SBATCH --job-name=kp_stage
+#SBATCH --output=logs/%x_%j.log
+#SBATCH --error=logs/%x_%j.err
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=32G
+#SBATCH --time=24:00:00
+#SBATCH --partition=shared         # <-- set to your cluster partition
+
+set -euo pipefail
+mkdir -p logs
+STAGE="${1:?Usage: sbatch slurm/submit.slurm <stage|all>}"
+cd "${SLURM_SUBMIT_DIR:-.}"
+bash run_pipeline.sh --stage "${STAGE}"
+
