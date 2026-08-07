@@ -294,6 +294,7 @@ Klebsiella-pneumoniae-Pipeline/
 │   ├── test_accessions_africa.txt  # NCBI accession list for a test `download` run
 │   ├── klebsiella_profiles.txt     # PubMLST Klebsiella profiles (CLONAL_PROFILES)
 │   └── test_gff3.tar.gz            # example GFF3 annotations for testing panaroo
+|   └── kpneumo_africa_metadata.tsv  # Downloaded metadata from the NCBI Pathogen database for all genomes from African countries
 ├── scripts/               # self-contained stage scripts (01–12, run order below)
 ├── R_scripts/             # independent R analysis suite (see below, not wired into run_pipeline.sh)
 ├── Python_scripts/        # independent Python analysis scripts (same)
