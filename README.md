@@ -1,6 +1,7 @@
-# KP-Africa Pipeline
+# Klebsiella pneumoniae Pipeline
 
-A config-driven, HPC-agnostic pipeline for comparative genomics of *Klebsiella pneumoniae*.
+A config-driven, HPC-agnostic pipeline for genomic epidemiology analysis of *Klebsiella pneumoniae*.
+
 Download assemblies from NCBI, QC them with CheckM2, and run annotation, typing,
 plasmid reconstruction, AMR screening, and functional annotation — each as an
 independently selectable **stage**.
@@ -193,7 +194,8 @@ that isn't installed yet rather than failing.
 ## Quick start
 
 ```bash
-git clone <your-repo-url> && cd kp-pipeline
+git clone git@github.com:SandraBabirye/Klebsiella-pneumoniae-Pipeline.git
+cd Klebsiella-pneumoniae-Pipeline
 
 # 1. Edit paths, thresholds, thread counts, env names:
 nano config.sh
@@ -209,6 +211,20 @@ bash run_pipeline.sh --help
 
 Stages requested together always execute in canonical order (the table above),
 regardless of how you list them.
+
+### Trying it on the bundled test data
+
+A small set of test inputs ships in `Data/` (see **Layout** and **Test data**
+below) so you can trial parts of the pipeline without assembling a full dataset
+first. It contains a list of NCBI accessions (`test_accessions_africa.txt`) to
+drive the `download` stage, the PubMLST *Klebsiella* profiles table
+(`klebsiella_profiles.txt`) used by `clonal_groups`, and a tarball of example
+GFF3 annotations (`test_gff3.tar.gz`). For example, fetch the test genomes and
+type them:
+```bash
+# point config.sh's download-accession list at Data/test_accessions_africa.txt first
+bash run_pipeline.sh --stage download,checkm,kleborate
+```
 
 ## Configuration
 
@@ -269,11 +285,15 @@ if you'd rather proceed even if a few individual genomes failed.
 ## Layout
 
 ```
-kp-pipeline/
+Klebsiella-pneumoniae-Pipeline/
 ├── config.sh              # all defaults
 ├── run_pipeline.sh        # driver: --stage / --config / --list
 ├── export_envs.sh         # export conda envs to Conda_env/*.yml
 ├── submit_bakta_array.sh  # submit Bakta as a SLURM array job
+├── Data/                  # small test inputs (see "Test data" below)
+│   ├── test_accessions_africa.txt  # NCBI accession list for a test `download` run
+│   ├── klebsiella_profiles.txt     # PubMLST Klebsiella profiles (CLONAL_PROFILES)
+│   └── test_gff3.tar.gz            # example GFF3 annotations for testing panaroo
 ├── scripts/               # self-contained stage scripts (01–12, run order below)
 ├── R_scripts/             # independent R analysis suite (see below, not wired into run_pipeline.sh)
 ├── Python_scripts/        # independent Python analysis scripts (same)
@@ -283,6 +303,24 @@ kp-pipeline/
 ├── Conda_env/             # exported environment .yml files
 └── Results/               # per-stage outputs (created at runtime)
 ```
+
+### Test data (`Data/`)
+
+`Data/` holds small test inputs for trialling the pipeline. It contains:
+
+- **`test_accessions_africa.txt`** — a list of NCBI assembly accessions you can
+  feed to the `download` stage to pull a small test set of *K. pneumoniae*
+  genomes instead of a full cohort.
+- **`klebsiella_profiles.txt`** — the PubMLST *Klebsiella* profiles table used
+  by `clonal_groups` for single-locus-variant rescue (point `CLONAL_PROFILES`
+  in `config.sh` here). This is the same file the `curl` command in the
+  Requirements section downloads.
+- **`test_gff3.tar.gz`** — a compressed set of example GFF3 annotation files,
+  handy for testing `panaroo` (and downstream `iqtree`/`eggnog`) without first
+  running `bakta`. Extract with `tar -xzf Data/test_gff3.tar.gz -C Data/`.
+
+These are for testing only — supply your own accessions/genomes and metadata for
+a real analysis.
 
 ## Outputs
 
@@ -333,8 +371,8 @@ install.packages(c("dplyr","tidyr","readr","stringr","forcats","scales",
 
 | Script | Purpose | Inputs |
 |---|---|---|
-| `R_scripts/fig1_geographic_distribution.R` | Africa choropleth + ST/source/AST panel figure (ggprism style) | `metadata_qc_passed.csv`, `kleborate_qc_passed.csv` |
-| `R_scripts/Function_analysisv2.R` | Pangenome + eggNOG functional analysis: accessory-vs-core enrichment (COG/CAZy, Fisher + BH/Bonferroni), Heaps' law openness, GT/GH family K-type specificity | Panaroo gene presence/absence, eggNOG annotations, Kleborate metadata |
+| `R_scripts/Metadata_overview.R` | Africa choropleth + ST/source/AST panel figure (ggprism style) | `metadata_qc_passed.csv`, `kleborate_qc_passed.csv` |
+| `R_scripts/Functional_enrichment_analysis.R` | Pangenome + eggNOG functional analysis: accessory-vs-core enrichment (COG/CAZy, Fisher + BH/Bonferroni), Heaps' law openness, GT/GH family K-type specificity | Panaroo gene presence/absence, eggNOG annotations, Kleborate metadata |
 | `R_scripts/genetic_environmnet_analysis.R` | Genomic neighborhood plots (gggenes) around target AMR genes, using AMRFinder + ISEScan + MOB-suite together | `all_amrfinder_results.tsv`, ISEScan CSV, `all_contig_report.txt` |
 | `R_scripts/plasmid_replicon_analysis.R` | Plasmid biology by pathotype, ST×replicon enrichment, replicon co-occurrence network, priority AMR-gene × replicon analysis | `all_mobtyper_results.txt`, `all_contig_report.txt`, `all_amrfinder_results.tsv`, Kleborate metadata |
 | `R_scripts/multipanel_figures.R` | Composites pre-rendered PNG panels (e.g. from `Python_scripts/temporal_dynamics.py`) into multi-panel figures | PNGs under `Results/Temporal_dynamics/` |
@@ -347,89 +385,8 @@ install.packages(c("dplyr","tidyr","readr","stringr","forcats","scales",
 | `Python_scripts/kleborate_analysis.py` | Publication figures from Kleborate + metadata: resistance/virulence-by-ST, genotype heatmap, pathotype classification, ST/CG→K→O alluvial diagrams | `python3 Python_scripts/kleborate_analysis.py --kleborate_tsv kleborate_qc_passed.tsv --metadata_tsv metadata_qc_passed.tsv --output_dir <dir>` |
 | `Python_scripts/temporal_dynamics.py` | AMR/virulence trends over time-period bins: ARG raincloud, resistance-score trends, drug-class prevalence, virulence-gene carriage | `python3 Python_scripts/temporal_dynamics.py -i metadata_with_pathotype_cg.tsv -a <hAMRonization_report> -o <dir>` (both inputs required) |
 
-## Troubleshooting
-
-**`unbound variable` on a config value (e.g. `AMR_DB: unbound variable`)**
-Your `config.sh` is out of date and missing a variable a stage script expects.
-Diff it against the version in this repo and add the missing line.
-
-**`conda activate` fails with `CONDA_BACKUP_CXX: unbound variable` or similar**
-Conda's own activate/deactivate scripts reference internal variables that
-aren't always set, which conflicts with this pipeline's `set -u`. Each stage
-script already wraps conda activation in `set +u` / `set -u` for this reason —
-if you still hit it, your conda install may need updating.
-
-**Bakta: `PilerCR could not be executed`**
-Bakta shells out to PilerCR for CRISPR detection. Either install it into the
-Bakta env (`conda install -c bioconda pilercr` inside `bakta_env`), or set
-`BAKTA_SKIP_CRISPR=true` in `config.sh` to skip CRISPR detection entirely.
-
-**Bakta fails partway through with `amrfinder error! error code: 1 ... try 'amrfinder_update --force_update'`**
-This is Bakta's own *internal* AMRFinderPlus expert-system check (separate
-from the pipeline's standalone `amrfinder` stage) — it uses the
-`amrfinderplus-db` subfolder inside `BAKTA_DB` (from Bakta's `db.tar.xz`), and
-that database can fall out of sync with the AMRFinderPlus binary bundled in
-`bakta_env`. Fix, exactly as the error suggests — run from the project root
-(reads the DB path straight out of `config.sh`, since `$BAKTA_DB` isn't set
-in a plain shell the way it is inside a stage script):
-```bash
-conda activate bakta_env
-amrfinder_update --force_update \
-  --database "$(grep '^BAKTA_DB=' config.sh | cut -d'"' -f2)/amrfinderplus-db"
-```
-Needs outbound internet access to NCBI — run it on the login node, not a
-compute node (this is a small download, not compute-heavy, so the login node
-is fine here). No `config.sh` changes needed: this DB is auto-detected as a
-subfolder of `BAKTA_DB`.
-
-If only specific genomes hit this (rather than all of them), check which
-ones before deciding whether to re-run:
-```bash
-grep -l "AMR expert system failed" Results/bakta/*/*.log
-```
-A `WARNING` in that log (rather than a full crash/traceback) means Bakta
-caught the failure and finished the annotation anyway, just without its own
-AMR-expert-system layer for that genome — your dedicated `amrfinder` stage
-still covers AMR fully and independently, so this is often safe to leave as
-is. To backfill it for a specific genome after updating the database:
-```bash
-rm -rf Results/bakta/<accession>
-bash run_pipeline.sh --stage bakta
-```
-
-**`Illegal instruction (core dumped)` running any tool (pilercr, mob_recon, etc.)**
-This means the binary was compiled for CPU instructions (commonly AVX2/AVX-512)
-that the machine you're on doesn't support. On a cluster, this usually means
-**you're running on the login node instead of a compute node** — login nodes
-are often older/smaller hardware than what the scheduler allocates. Check:
-```bash
-lscpu | grep -i flags | tr ' ' '\n' | grep -E 'avx2|avx512'
-```
-If empty, don't run pipeline stages directly on that shell. Always go through
-an interactive allocation or `sbatch`:
-```bash
-srun --cpus-per-task=8 --mem=16G --time=01:00:00 --partition=shared --pty bash
-# or:
-sbatch --job-name=bakta --cpus-per-task=16 --mem=32G slurm/submit.slurm bakta
-```
-
-**A per-genome stage (`bakta`/`mob_recon`/`amrfinder`) reports `FAILED <sample>`**
-Check that sample's own log before assuming a config problem:
-```bash
-cat Results/<stage>/<sample>/mob_recon.log        # or the stage's own log file
-```
-The most common cause is the CPU/login-node issue above.
-
-**mob_recon: `shutil.rmtree` traceback failing at `os.rmdir`**
-Caused by writing a log file *inside* the same directory mob_recon's `--force`
-deletes and recreates. On NFS-mounted shared storage, a file still open for
-writing can't be fully unlinked — NFS leaves a hidden `.nfsXXXXXX` placeholder
-behind, so the directory looks "not empty" and `rmtree` fails. `mob_recon`'s
-output now streams straight to stdout/stderr (captured in the job's own
-`logs/mob_recon_<jobid>.log` under SLURM) instead of a file inside the
-per-sample output directory.
-
 ## Citing the tools
 
 Please cite CheckM2, Bakta, Kleborate, MOB-suite, AMRFinderPlus, eggNOG-mapper,
 IQ-TREE, and NCBI Datasets when publishing results produced with this pipeline.
+

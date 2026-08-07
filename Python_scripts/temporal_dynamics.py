@@ -825,6 +825,16 @@ def analyze_arg_gene_counts(df):
     log(f"  Most prevalent ARG overall: {top_gene} "
         f"(present in {top_gene_count}/{n_total} genomes, {top_gene_pct:.1f}%)")
 
+    log("\n  Prevalence (%) of all ARGs in the dataset:")
+    all_genes_table = pd.DataFrame({
+        "n_genomes": gene_freq.astype(int),
+        "prevalence_%": gene_prevalence_pct,
+    })
+    log(all_genes_table.to_string())
+    gene_prev_tsv_path = f"{OUT_DIR}/gene_prevalence.tsv"
+    all_genes_table.to_csv(gene_prev_tsv_path, sep="\t")
+    log(f"  Saved: {gene_prev_tsv_path}")
+
     log("\n  Top 10 most prevalent ARGs overall:")
     top10 = pd.DataFrame({
         "n_genomes": gene_freq.head(10).astype(int),
@@ -1082,8 +1092,11 @@ def fig_amr_e_dual_heatmap(df, gene_class_map):
  
     prev_mat, abund_mat, gene_cat, order, cat_colors = _prepare_arg_heatmap_data(df, gene_class_map)
  
-    log("Gene prevalence (%) [first 15 rows shown]:")
-    log(prev_mat.head(15).round(1).to_string())
+    log("Gene prevalence (%) by period, all genes:")
+    log(prev_mat.round(1).to_string())
+    temporal_gene_prev_tsv_path = f"{OUT_DIR}/temporal_gene_prevalence.tsv"
+    prev_mat.round(1).to_csv(temporal_gene_prev_tsv_path, sep="\t")
+    log(f"  Saved: {temporal_gene_prev_tsv_path}")
  
     # ---------- standalone images first ----------
     fig_amr_e1_prevalence_heatmap(prev_mat, order)
@@ -1303,6 +1316,9 @@ def fig_amr_f_gene_clone_heatmap(df, gene_class_map,
     tsv_path = f"{OUT_DIR}/gene_clone_prevalence.tsv"
     prev_mat.round(1).to_csv(tsv_path, sep="\t")
     log(f"  Saved: {tsv_path}")
+
+    log("\n  Gene prevalence (%) by ST/clonal group:")
+    log(prev_mat.round(1).to_string())
  
     # slightly larger canvas so the bigger labels have room
     fig_w = min(34, max(10, 0.50 * n_cg + 4.5))
