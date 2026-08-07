@@ -1,6 +1,7 @@
-# KP-Africa Pipeline
+# Klebsiella pneumoniae Pipeline
 
-A config-driven, HPC-agnostic pipeline for comparative genomics of *Klebsiella pneumoniae*.
+A config-driven, HPC-agnostic pipeline for genomic epidemiology analysis of *Klebsiella pneumoniae*.
+
 Download assemblies from NCBI, QC them with CheckM2, and run annotation, typing,
 plasmid reconstruction, AMR screening, and functional annotation — each as an
 independently selectable **stage**.
@@ -346,88 +347,6 @@ install.packages(c("dplyr","tidyr","readr","stringr","forcats","scales",
 |---|---|---|
 | `Python_scripts/kleborate_analysis.py` | Publication figures from Kleborate + metadata: resistance/virulence-by-ST, genotype heatmap, pathotype classification, ST/CG→K→O alluvial diagrams | `python3 Python_scripts/kleborate_analysis.py --kleborate_tsv kleborate_qc_passed.tsv --metadata_tsv metadata_qc_passed.tsv --output_dir <dir>` |
 | `Python_scripts/temporal_dynamics.py` | AMR/virulence trends over time-period bins: ARG raincloud, resistance-score trends, drug-class prevalence, virulence-gene carriage | `python3 Python_scripts/temporal_dynamics.py -i metadata_with_pathotype_cg.tsv -a <hAMRonization_report> -o <dir>` (both inputs required) |
-
-## Troubleshooting
-
-**`unbound variable` on a config value (e.g. `AMR_DB: unbound variable`)**
-Your `config.sh` is out of date and missing a variable a stage script expects.
-Diff it against the version in this repo and add the missing line.
-
-**`conda activate` fails with `CONDA_BACKUP_CXX: unbound variable` or similar**
-Conda's own activate/deactivate scripts reference internal variables that
-aren't always set, which conflicts with this pipeline's `set -u`. Each stage
-script already wraps conda activation in `set +u` / `set -u` for this reason —
-if you still hit it, your conda install may need updating.
-
-**Bakta: `PilerCR could not be executed`**
-Bakta shells out to PilerCR for CRISPR detection. Either install it into the
-Bakta env (`conda install -c bioconda pilercr` inside `bakta_env`), or set
-`BAKTA_SKIP_CRISPR=true` in `config.sh` to skip CRISPR detection entirely.
-
-**Bakta fails partway through with `amrfinder error! error code: 1 ... try 'amrfinder_update --force_update'`**
-This is Bakta's own *internal* AMRFinderPlus expert-system check (separate
-from the pipeline's standalone `amrfinder` stage) — it uses the
-`amrfinderplus-db` subfolder inside `BAKTA_DB` (from Bakta's `db.tar.xz`), and
-that database can fall out of sync with the AMRFinderPlus binary bundled in
-`bakta_env`. Fix, exactly as the error suggests — run from the project root
-(reads the DB path straight out of `config.sh`, since `$BAKTA_DB` isn't set
-in a plain shell the way it is inside a stage script):
-```bash
-conda activate bakta_env
-amrfinder_update --force_update \
-  --database "$(grep '^BAKTA_DB=' config.sh | cut -d'"' -f2)/amrfinderplus-db"
-```
-Needs outbound internet access to NCBI — run it on the login node, not a
-compute node (this is a small download, not compute-heavy, so the login node
-is fine here). No `config.sh` changes needed: this DB is auto-detected as a
-subfolder of `BAKTA_DB`.
-
-If only specific genomes hit this (rather than all of them), check which
-ones before deciding whether to re-run:
-```bash
-grep -l "AMR expert system failed" Results/bakta/*/*.log
-```
-A `WARNING` in that log (rather than a full crash/traceback) means Bakta
-caught the failure and finished the annotation anyway, just without its own
-AMR-expert-system layer for that genome — your dedicated `amrfinder` stage
-still covers AMR fully and independently, so this is often safe to leave as
-is. To backfill it for a specific genome after updating the database:
-```bash
-rm -rf Results/bakta/<accession>
-bash run_pipeline.sh --stage bakta
-```
-
-**`Illegal instruction (core dumped)` running any tool (pilercr, mob_recon, etc.)**
-This means the binary was compiled for CPU instructions (commonly AVX2/AVX-512)
-that the machine you're on doesn't support. On a cluster, this usually means
-**you're running on the login node instead of a compute node** — login nodes
-are often older/smaller hardware than what the scheduler allocates. Check:
-```bash
-lscpu | grep -i flags | tr ' ' '\n' | grep -E 'avx2|avx512'
-```
-If empty, don't run pipeline stages directly on that shell. Always go through
-an interactive allocation or `sbatch`:
-```bash
-srun --cpus-per-task=8 --mem=16G --time=01:00:00 --partition=shared --pty bash
-# or:
-sbatch --job-name=bakta --cpus-per-task=16 --mem=32G slurm/submit.slurm bakta
-```
-
-**A per-genome stage (`bakta`/`mob_recon`/`amrfinder`) reports `FAILED <sample>`**
-Check that sample's own log before assuming a config problem:
-```bash
-cat Results/<stage>/<sample>/mob_recon.log        # or the stage's own log file
-```
-The most common cause is the CPU/login-node issue above.
-
-**mob_recon: `shutil.rmtree` traceback failing at `os.rmdir`**
-Caused by writing a log file *inside* the same directory mob_recon's `--force`
-deletes and recreates. On NFS-mounted shared storage, a file still open for
-writing can't be fully unlinked — NFS leaves a hidden `.nfsXXXXXX` placeholder
-behind, so the directory looks "not empty" and `rmtree` fails. `mob_recon`'s
-output now streams straight to stdout/stderr (captured in the job's own
-`logs/mob_recon_<jobid>.log` under SLURM) instead of a file inside the
-per-sample output directory.
 
 ## Citing the tools
 
