@@ -8,11 +8,11 @@
 #   sbatch slurm/submit.slurm all
 #
 # Suggested resources per stage (cpus / mem / time), in run order:
-#   download       10 / 50G / 06:00:00   mob_recon  16 / 32G / 24:00:00
-#   checkm         32 / 64G / 06:00:00   amrfinder  16 / 32G / 24:00:00
-#   filter_qc       4 /  8G / 00:30:00   bakta      16 / 32G / 24:00:00
-#   kleborate      64 / 32G / 12:00:00   panaroo    32 / 64G / 12:00:00
-#   clonal_groups   4 /  8G / 00:30:00   eggnog     32 / 80G / 24:00:00
+#   download       10 / 50G / 24:00:00      mob_recon  16 / 32G / UNLIMITED
+#   checkm         32 / 64G / UNLIMITED     amrfinder  16 / 32G / UNLIMITED
+#   filter_qc       4 /  8G / 00:30:00      bakta      16 / 32G / UNLIMITED
+#   kleborate      64 / 32G / UNLIMITED     panaroo    32 / 64G / UNLIMITED
+#   clonal_groups   4 /  8G / 00:30:00      eggnog     32 / 80G / UNLIMITED
 #   qc_analysis     4 / 16G / 01:00:00
 # kleborate/mob_recon/amrfinder/bakta loop over genomes one at a time. For
 # large sets, submit them as a SLURM array (one genome per task) or raise the
