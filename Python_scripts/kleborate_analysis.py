@@ -1,32 +1,3 @@
-"""
-Kleborate visualization suite for K. pneumoniae surveillance data.
-
-Generates individual, publication-quality (600 dpi) figures from a
-Kleborate results table + matching metadata table (joined on the first
-column of each file, the assembly/genome accession). Edit KLEBORATE_TSV,
-METADATA_TSV, and OUTPUT_DIR below (or pass them as CLI args).
-
-Key derived columns (see prepare()):
-    ST_group      ST, with rare STs (< MIN_GENOMES_PER_ST genomes) pooled
-                  into "Other" -- used by most by-ST figures.
-    pathotype     Convergent / hvKp / MDR / Unassigned, from Kleborate's
-                  own resistance_score/virulence_score fields (Wyres 2019 /
-                  Lam 2021 framework) -- see classify_pathotype().
-    clonal_group  "CG" + clonal_group_number from the metadata (e.g.
-                  258 -> "CG258"), or "Unassigned" if missing -- see
-                  format_cg()/assign_clonal_group(). cg_category /
-                  is_MDR_ST / is_HV_ST flag whether that CG is in the
-                  literature-curated MDR_CGS / HV_CGS lists below.
-
-Figures produced: resistance/virulence score-by-ST bars, the combined
-genotype heatmap (region/pathotype/K/O/host + AMR & virulence gene
-heatmaps), carbapenemase & ESBL distribution strip plots, K/O-locus
-composition-by-ST bars and top-N bar charts, ST distribution waffle/bar
-charts, pathotype-by-clonal-group bars, and ST/CG -> K type -> O type
-alluvial (Sankey) diagrams (top 20 ST/CG, top 20 K type, top 10 O type,
-no "Other" node -- see the ALLUVIAL section below).
-"""
-
 import os
 import re
 import argparse
@@ -38,18 +9,81 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.colors import LinearSegmentedColormap
 import matplotlib.colors as mcolors
 from matplotlib.path import Path
+import matplotlib.transforms as mtransforms
+from matplotlib.ticker import MaxNLocator
+import geopandas as gpd
+from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 
 
 # ============================================================================
 # CONFIG -- edit these for your own run
 # ============================================================================
 # These are defaults. Override at run time with command-line arguments, e.g.:
-#   python kleborate_viz.py --kleborate path/to/kleborate.tsv --metadata path/to/metadata.tsv --output-dir results/
+#   python kleborate_analysis2.py --kleborate path/to/kleborate.tsv --metadata path/to/metadata.tsv --output-dir results/
 KLEBORATE_TSV = "kleborate_qc_passed.tsv"
 METADATA_TSV = "metadata_qc_passed.tsv"
 OUTPUT_DIR = "Kleborate_Overview3"
 
-DPI = 300
+# ---- dereplicated-assembly subset -----------------------------------------
+# Folder of dereplicated genome assemblies, one file per genome, the filename
+# carrying the assembly accession (e.g. "GCA_002150645.1.fasta" or
+# "GCA_002150645.1_ASM215064v1_genomic.fna"). When ASSEMBLY_DIR is set,
+# load_data() keeps ONLY the Kleborate rows whose accession matches a file in
+# this folder, so every downstream figure/table is built from that subset.
+# Set to None (or pass --assembly-dir "") to process every sample in the
+# Kleborate table, as before.
+ASSEMBLY_DIR = None
+# File extensions stripped off an assembly filename to recover its accession
+# (longest-first; .gz-compressed variants handled). Add any others you use.
+ASSEMBLY_EXTS = (".fasta.gz", ".fna.gz", ".fa.gz", ".fasta", ".fna", ".fa",
+                 ".gbff.gz", ".gbff", ".gbk", ".gz")
+# Matches an embedded GenBank/RefSeq assembly accession, e.g. "GCA_002150645.1"
+ACCESSION_RE = re.compile(r"GC[AF]_\d+\.\d+")
+
+# ============================================================================
+# SHARED COLOUR PALETTE -- Paul Tol colourblind-safe qualitative hues
+# ============================================================================
+# Single source of truth for every categorical colour scheme below, so hues
+# stay consistent, muted (print-friendly) and distinguishable under the common
+# forms of colour-vision deficiency. Tol 'bright'/'muted' sets.
+# Ordinal score ramps (RES_COLORS / VIR_SCORE_COLORS) deliberately do NOT use
+# these -- a score is a magnitude, so it gets a single-hue light->dark ramp.
+TOL_BLUE      = "#4477AA"
+TOL_CYAN      = "#66CCEE"
+TOL_TEAL      = "#44AA99"
+TOL_GREEN     = "#228833"
+TOL_OLIVE     = "#999933"
+TOL_SAND      = "#CCBB44"
+TOL_ROSE      = "#EE6677"
+TOL_WINE      = "#882255"
+TOL_PURPLE    = "#AA3377"
+TOL_INDIGO    = "#332288"
+TOL_GREY      = "#BBBBBB"
+TOL_PALE_GREY = "#DDDDDD"
+TOL_DARK      = "#4D4D4D"   # softened stand-in for pure black
+# ---- Pathotype palette (Okabe-Ito based; publication) --------------------
+# MDR-cKp dominates (~66% of genomes), so the two classical-Kp groups stay
+# neutral grey to avoid flooding the figure, and saturated colour is reserved
+# for the rare but clinically important hvKp / Convergent. Keep these in sync
+# with PATHOTYPE_COLORS / PATHOTYPE_CG_COLORS below.
+PATH_NONMDR   = "#D9D9D9"   # light grey  -- non-MDR cKp (classical, susceptible)
+PATH_MDR      = "#969696"   # medium grey -- MDR-cKp  (classical, resistant; dominant)
+PATH_HV       = "#0072B2"   # Okabe-Ito blue      -- hvKp
+PATH_CONV     = "#D55E00"   # Okabe-Ito vermilion -- Convergent (MDR + hypervirulent); ONE shared Convergent colour across every figure (= CONVERGENCE_SHADE)
+PATH_UNASSN   = "#F2F2F2"   # near-white  -- Unassigned (missing score; none in this dataset)
+
+# Long qualitative sequence for high-cardinality axes (ST / K-O locus /
+# alluvial). No palette is colourblind-safe at ~20 categories, so these
+# figures rely on their direct text labels for identity; this sequence just
+# replaces the garish tab20/tab20b with muted, print-friendly Tol hues.
+TOL_QUALITATIVE = [
+    "#4477AA", "#EE6677", "#228833", "#CCBB44", "#66CCEE", "#AA3377",
+    "#332288", "#44AA99", "#117733", "#999933", "#DDCC77", "#CC6677",
+    "#882255", "#AA4499", "#77AADD", "#EE8866", "#EEDD88", "#FFAABB",
+    "#99DDFF", "#44BB99", "#BBCC33", "#AAAA00",
+]
+
+DPI = 600  # publication default (was 300; matches the 600 dpi noted in the module docstring)
 MIN_GENOMES_PER_ST = 10  # STs with fewer genomes than this -> "Other"
 TOP_N_STS = 20  # number of individual STs to show in the ST waffle/bar plots
                 # below (everything else collapses into "Other") -- this is
@@ -78,7 +112,7 @@ MIN_SOURCE_N = 15       # isolation_source_clean categories smaller than this
 TOP_N_SEROTYPE_VIR = 10  # top O types / top K types shown (typed calls only,
                         # "unknown (KLxx)"/"unknown (OLxx)" excluded)
 
-# ---- Kleborate column names (legacy/short format) -------------------------
+# ---- Kleborate column names -------------------------------------------------
 COL_ST = "ST"
 COL_VIR_SCORE = "virulence_score"
 COL_RES_SCORE = "resistance_score"
@@ -124,10 +158,10 @@ COL_CIPRO_PROFILE = "Ciprofloxacin_profile"
 COL_CIPRO_MIC = "Ciprofloxacin_MIC_prediction"
 
 CIPRO_COLORS = {
-    "wildtype S": "#a6a6a6",
-    "nonwildtype R": "#a50f15",
-    "nonwildtype I": "#f4a582",
-    "unknown": "#dddddd",
+    "wildtype S": TOL_GREY,       # was "#a6a6a6"
+    "nonwildtype R": TOL_WINE,    # was "#a50f15" (harsh fire-engine red)
+    "nonwildtype I": TOL_SAND,    # was "#f4a582"
+    "unknown": TOL_PALE_GREY,     # was "#dddddd"
 }
 
 VIR_COLS = {
@@ -151,71 +185,104 @@ REGION_MAP = {
     "Libya": "Northern Africa", "Morocco": "Northern Africa",
     "Algeria": "Northern Africa", "Sudan": "Northern Africa",
     "Ghana": "Western Africa", "Nigeria": "Western Africa", "Senegal": "Western Africa",
+    "Burkina Faso": "Western Africa","Mali": "Western Africa","Niger": "Western Africa",
     "Tanzania": "Eastern Africa", "Ethiopia": "Eastern Africa",
     "Madagascar": "Eastern Africa", "Kenya": "Eastern Africa",
     "Uganda": "Eastern Africa", "Rwanda": "Eastern Africa",
-    "Malawi": "Eastern Africa", "Zambia": "Eastern Africa",
+    "Malawi": "Eastern Africa", "Zambia": "Eastern Africa","Mozambique": "Eastern Africa",
     "Cameroon": "Middle Africa",
-    "South Africa": "Southern Africa", "Botswana": "Southern Africa",
+    "South Africa": "Southern Africa", "Botswana": "Southern Africa"
+
 }
 REGION_COLORS = {
-    "Northern Africa": "#ee2e3d", "Western Africa": "#f08a6c",
-    "Eastern Africa": "#7a5a19", "Middle Africa": "#bfa14a",
-    "Southern Africa": "#1f5fa0", "Other/unknown": "#bbbbbb",
+    # was: Northern "#ee2e3d" (neon red), Western "#f08a6c", Eastern "#7a5a19"
+    # (brown, too close to Middle's gold "#bfa14a"), Southern "#1f5fa0".
+    "Northern Africa": TOL_ROSE,
+    "Western Africa": TOL_SAND,
+    "Eastern Africa": TOL_TEAL,
+    "Middle Africa": TOL_OLIVE,
+    "Southern Africa": TOL_INDIGO,
+    "Other/unknown": TOL_GREY,
 }
 HOST_COLORS = {
-    "human": "#000000", "environmental": "#3a8fd1", "animal": "#f2a6c1",
-    "food": "#6a1b8a", "unknown": "#bbbbbb",
+    # was: human "#000000" (pure black, reads heavy), environmental "#3a8fd1",
+    # animal "#f2a6c1" (low-contrast pink), food "#6a1b8a".
+    "human": TOL_INDIGO,
+    "environmental": TOL_CYAN,
+    "animal": TOL_ROSE,
+    "food": TOL_GREEN,
+    "unknown": TOL_GREY,
 }
 
 PATHOTYPE_COLORS = {
-    "hvKp": "#1f5fd8", "MDR": "#9e1b1b",
-    "Convergent": "#7b2d8e", "Unassigned": "#bbbbbb",
+    # Okabe-Ito-based publication palette (see PATH_* constants above). The
+    # two classical-Kp groups are neutral greys (MDR-cKp dominates the data,
+    # ~66%, so colour there would flood the figure); saturated colour is kept
+    # for the rare hvKp (blue) and Convergent (vermilion).
+    "non-MDR cKp": PATH_NONMDR,
+    "MDR-cKp": PATH_MDR,
+    "hvKp": PATH_HV,
+    "Convergent": PATH_CONV,
+    "Unassigned": PATH_UNASSN,
+    # "cKp": TOL_GREY,   # replaced by the non-MDR cKp / MDR-cKp split above
 }
 
 RES_LABELS = {0: "0: ESBL-, Carb-", 1: "1: ESBL+, Carb-", 2: "2: Carb+", 3: "3: Carb+, Col+"}
+# Ordinal ramp: neutral grey (score 0) -> single-hue light->dark red
+# (ColorBrewer OrRd), so rising resistance reads as steadily darker.
+# was: "#a6a6a6" / "#feca5d" (glary yellow) / "#ed7215" / "#862e05".
 RES_COLORS = {
-    "0: ESBL-, Carb-": "#a6a6a6",
-    "1: ESBL+, Carb-": "#feca5d",
-    "2: Carb+": "#ed7215",
-    "3: Carb+, Col+": "#862e05",
+    "0: ESBL-, Carb-": "#D9D9D9",
+    "1: ESBL+, Carb-": "#FDBB84",
+    "2: Carb+": "#E34A33",
+    "3: Carb+, Col+": "#99000D",
 }
 
 VIR_LABELS = {
     0: "0: None", 1: "1: ybt", 2: "2: ybt + clb", 3: "3: iuc (VP)",
     4: "4: ybt + iuc (VP)", 5: "5: ybt + clb + iuc (VP)",
 }
+# Ordinal ramp: neutral grey (score 0) -> single-hue light->dark blue
+# (ColorBrewer Blues). was a rainbow (grey->pale blue->blue->teal->green->
+# dark green), where hue jumped so "higher score" did not read as "darker".
 VIR_SCORE_COLORS = {
-    "0: None": "#a6a6a6",
-    "1: ybt": "#c0c9e2",
-    "2: ybt + clb": "#66a9cf",
-    "3: iuc (VP)": "#1e89a7",
-    "4: ybt + iuc (VP)": "#017165",
-    "5: ybt + clb + iuc (VP)": "#014e3e",
+    "0: None": "#D9D9D9",
+    "1: ybt": "#C6DBEF",
+    "2: ybt + clb": "#9ECAE1",
+    "3: iuc (VP)": "#6BAED6",
+    "4: ybt + iuc (VP)": "#3182BD",
+    "5: ybt + clb + iuc (VP)": "#08519C",
 }
 CARB_COLORS = {
-    "KPC": "#3f9684", "multiple": "#3a6c9a", "NDM": "#473b78", "other": "#f4c01e",
-    "OXA": "#ec4899", "VIM": "#9cd2ec", "none": "#c9c9c9",
+    # was: other "#f4c01e" (glary yellow), OXA "#ec4899" (magenta).
+    "KPC": TOL_TEAL,
+    "multiple": TOL_INDIGO,
+    "NDM": TOL_WINE,
+    "other": TOL_SAND,
+    "OXA": TOL_ROSE,
+    "VIM": TOL_CYAN,
+    "none": TOL_PALE_GREY,
 }
 CARB_ORDER = ["KPC", "multiple", "NDM", "other", "OXA", "VIM", "none"]
 KNOWN_FAMILIES = {"KPC", "NDM", "OXA", "VIM", "IMP", "GES"}
 
 # ---- K/O-locus-by-ST bubble plot colours -----------------------------------
-BUBBLE_K_COLOR = "#f0724a"   # orange (K locus panel)
-BUBBLE_O_COLOR = "#4a90d9"   # blue (O locus panel)
+BUBBLE_K_COLOR = TOL_ROSE   # K locus panel (was "#f0724a" orange)
+BUBBLE_O_COLOR = TOL_BLUE   # O locus panel (was "#4a90d9")
 
 # ---- serotype-by-source stacked bars: palette styled after the reference
 # figure (light blue -> warm tan -> deeper blue -> greens -> ... -> grey
 # "other"), assigned in descending-frequency order rather than tied to a
 # specific serotype number, since this dataset's O-typing nomenclature
 # (e.g. "O1\u03b1\u03b2,2\u03b1") doesn't map 1:1 onto the reference's O1/O2/... labels.
+# Tol qualitative order (muted, print-friendly); "other" -> dark grey.
 O_SEROTYPE_PALETTE = [
-    "#aed4e8", "#e8c894", "#2f6f9e", "#7fbf7f", "#a8d5a2",
-    "#7a3030", "#c98fb0", "#e8a37a", "#d9c76a", "#5a5a8a",
+    TOL_BLUE, TOL_SAND, TOL_INDIGO, TOL_GREEN, TOL_TEAL,
+    TOL_WINE, TOL_PURPLE, TOL_ROSE, TOL_OLIVE, TOL_CYAN,
 ]
 K_SEROTYPE_PALETTE = [
-    "#f2c14e", "#3fae9e", "#d9548c", "#f28c28", "#7fbf4d",
-    "#2f7d32", "#8a3030", "#3f6fae", "#8a4fae", "#c77fc7",
+    TOL_SAND, TOL_TEAL, TOL_PURPLE, TOL_ROSE, TOL_GREEN,
+    TOL_INDIGO, TOL_WINE, TOL_BLUE, TOL_OLIVE, TOL_CYAN,
 ]
 OTHER_SEROTYPE_COLOR = "#555555"
 
@@ -224,23 +291,113 @@ OTHER_SEROTYPE_COLOR = "#555555"
 # blue/orange/brick-red triad, extended with 3 more distinct hues for the
 # extra genes (that figure only needed 3 colours, for 3 time periods).
 SIDEROPHORE_COLORS = {
-    "Yersiniabactin": "#2f6fad",  # blue
-    "Colibactin": "#e8a33d",      # marigold / orange
-    "Aerobactin": "#b5342c",      # brick red
-    "Salmochelin": "#4f9d69",     # green
-    "RmpADC": "#8e6bb0",          # purple
-    "rmpA2": "#8c6350",           # brown
+    # was: Aerobactin "#b5342c" (brick red) sat next to Salmochelin "#4f9d69"
+    # (green) -- a red/green pair, the worst case for deuteranopia. Now the
+    # red (wine) and green are well separated and no two adjacent bars clash.
+    "Yersiniabactin": TOL_BLUE,
+    "Colibactin": TOL_SAND,
+    "Aerobactin": TOL_WINE,
+    "Salmochelin": TOL_GREEN,
+    "RmpADC": TOL_PURPLE,
+    "rmpA2": TOL_OLIVE,
 }
 
 
 # ============================================================================
 # LOAD + SHARED PREP
 # ============================================================================
+def extract_accession(name):
+    """Recover the assembly accession from a Kleborate 'strain' value or an
+    assembly filename. Strips a known assembly extension, then prefers an
+    embedded GCA_/GCF_ accession if one is present; otherwise returns the
+    remaining basename unchanged (so non-NCBI naming schemes still match as
+    long as they agree between the folder and the Kleborate table).
+
+        "GCA_002150645.1"                       -> "GCA_002150645.1"
+        "GCA_002150645.1.fasta"                 -> "GCA_002150645.1"
+        "GCA_002150645.1_ASM215064v1_genomic.fna" -> "GCA_002150645.1"
+        "my_isolate_047.fna.gz"                 -> "my_isolate_047"
+    """
+    name = os.path.basename(str(name))
+    low = name.lower()
+    for ext in ASSEMBLY_EXTS:
+        if low.endswith(ext):
+            name = name[: -len(ext)]
+            break
+    m = ACCESSION_RE.search(name)
+    return m.group(0) if m else name
+
+
+def load_assembly_accessions(folder):
+    """Set of accessions represented by the files in `folder` (one per
+    genome). Raises if the folder is missing, so a wrong path fails loudly
+    instead of silently filtering every genome away."""
+    if not os.path.isdir(folder):
+        raise FileNotFoundError(f"ASSEMBLY_DIR does not exist: {folder}")
+    accs = {
+        extract_accession(f)
+        for f in os.listdir(folder)
+        if os.path.isfile(os.path.join(folder, f))
+    }
+    accs.discard("")
+    if not accs:
+        raise ValueError(f"No assembly files found in ASSEMBLY_DIR: {folder}")
+    return accs
+
+
+def shorten_kleborate_columns(df):
+    """Kleborate v3 emits long '<module>__<submodule>__<field>' headers (e.g.
+    'klebsiella_pneumo_complex__mlst__ST'), but the rest of this script refers
+    to the short field names ('ST', 'virulence_score', 'Yersiniabactin',
+    'K_locus', ...). Rename each '__'-delimited column to its final segment.
+    Any short name that would collide with another column is left unchanged
+    (with a warning) so no column is silently overwritten. No-op on files that
+    already use short headers (nothing contains '__')."""
+    from collections import Counter
+    short = {c: (c.rsplit("__", 1)[-1] if "__" in c else c) for c in df.columns}
+    counts = Counter(short.values())
+    rename = {c: s for c, s in short.items() if counts[s] == 1 and c != s}
+    collided = sorted({s for s, n in counts.items() if n > 1})
+    if collided:
+        print(f"Note: kept long headers for ambiguous Kleborate columns "
+              f"(short name not unique): {collided}")
+    if rename:
+        print(f"Renamed {len(rename)} Kleborate v3 long column headers to short names.")
+    return df.rename(columns=rename)
+
+
 def load_data():
     kl = pd.read_csv(KLEBORATE_TSV, sep="\t", low_memory=False)
     md = pd.read_csv(METADATA_TSV, sep="\t", low_memory=False)
+    kl = shorten_kleborate_columns(kl)   # v3 long headers -> short field names
     kl = kl.rename(columns={kl.columns[0]: "assembly"})
     md = md.rename(columns={md.columns[0]: "assembly"})
+
+    # ---- subset to the dereplicated assemblies in ASSEMBLY_DIR ------------
+    # Keep only Kleborate rows whose accession matches a file in the folder.
+    # Done on `kl` (before the metadata merge) so the whole pipeline runs on
+    # the dereplicated subset. No-op when ASSEMBLY_DIR is None.
+    if ASSEMBLY_DIR:
+        wanted = load_assembly_accessions(ASSEMBLY_DIR)
+        kl_acc = kl["assembly"].apply(extract_accession)
+        keep = kl_acc.isin(wanted)
+        matched = set(kl_acc[keep])
+        print(f"Dereplication filter: {len(wanted)} accessions in "
+              f"{ASSEMBLY_DIR}; kept {int(keep.sum())}/{len(kl)} Kleborate rows "
+              f"({len(matched)} distinct accessions matched).")
+        missing = wanted - matched
+        if missing:
+            print(f"  Note: {len(missing)} folder accessions had no Kleborate "
+                  f"row, e.g. {', '.join(sorted(missing)[:5])}"
+                  f"{' ...' if len(missing) > 5 else ''}")
+        kl = kl[keep].copy()
+        if kl.empty:
+            raise ValueError(
+                "No Kleborate rows matched the folder accessions -- check that "
+                "ASSEMBLY_DIR filenames carry the same accession as the "
+                "Kleborate 'strain' column (see extract_accession())."
+            )
+
     merged = kl.merge(md, on="assembly", how="inner", suffixes=("", "_md"))
 
     # ---- rmpA2 column: auto-detect + rename to canonical 'rmpA2' ----------
@@ -289,20 +446,63 @@ def load_data():
 
 
 def classify_pathotype(row):
+    # 4-group model (non-MDR cKp / MDR-cKp / hvKp / Convergent). The cKp
+    # group (virulence_score < 3, i.e. lacks the iuc aerobactin locus) is
+    # subdivided by antimicrobial resistance burden: resistance_score >= 1
+    # (presence of an ESBL, carbapenemase, or colistin resistance
+    # determinant) -> MDR-cKp; resistance_score 0 -> non-MDR cKp.
+    # virulence_score >= 3 marks aerobactin (iuc) carriage, i.e.
+    # hypervirulence; resistance_score 1 = ESBL, 2 = carbapenemase,
+    # 3 = +colistin. These rules are exhaustive: every scored genome falls
+    # into exactly one of the four categories.
+    #   non-MDR cKp          v 0-2, r 0    -- lacks iuc, no ESBL/Carb/Col
+    #   MDR-cKp              v 0-2, r 1-3  -- lacks iuc, >=1 ESBL/Carb/Col
+    #   Hypervirulent (hvKp) v 3-5, r 0    -- iuc, no ESBL/Carb/Col
+    #   Convergent (conKp)   v 3-5, r 1-3  -- iuc + >=1 ESBL/Carb/Col
+    #   Unassigned           virulence or resistance score missing/unscorable
+    #                        (kept so such genomes are not silently mis-called)
     v, r = row[COL_VIR_SCORE], row[COL_RES_SCORE]
+    if pd.isna(v) or pd.isna(r):
+        return "Unassigned"
     if v >= 3 and r >= 1:
         return "Convergent"
     if v >= 3 and r == 0:
         return "hvKp"
     if v < 3 and r >= 1:
-        return "MDR"
-    return "Unassigned"
+        return "MDR-cKp"
+    return "non-MDR cKp"
 
 
 def detected(series):
     """Boolean Series: True where Kleborate called a hit (not '-' / NaN)."""
     return series.notna() & (series.astype(str).str.strip() != "-")
 
+
+def report_st_summary(df):
+    """Print and save genome counts and percentages for every assigned ST."""
+    st = df[COL_ST].astype("string").str.strip()
+    valid = st.notna() & ~st.isin(["", "-", "Unknown", "Unassigned"])
+    total = len(df)
+
+    summary = (
+        st[valid]
+        .value_counts()
+        .rename_axis("ST")
+        .reset_index(name="n_genomes")
+    )
+    summary["pct_of_total"] = (summary["n_genomes"] / total * 100).round(2)
+
+    print(
+        f"\n=== ST summary: {summary['ST'].nunique()} distinct assigned STs; "
+        f"{int(valid.sum())}/{total} genomes assigned ==="
+    )
+    print(summary.to_string(index=False))
+    print(f"Unassigned/missing ST: {total - int(valid.sum())} genomes")
+
+    path = os.path.join(OUTPUT_DIR, "ST_summary.tsv")
+    summary.to_csv(path, sep="\t", index=False)
+    print(f"Saved: {path}")
+    return summary
 
 def add_st_groups(df, min_n=MIN_GENOMES_PER_ST):
     """Group any ST with fewer than min_n genomes into 'Other'.
@@ -365,17 +565,17 @@ def classify_carbapenemase(value):
     return fam if fam in CARB_ORDER else "other"
 
 
-
 def build_locus_palette(series, top_n=20):
     """Top_n most frequent locus calls -> distinct tab20 colours; any other
     typeable call -> dark grey 'other'; untypeable ('-') -> light grey."""
     s = series.astype(str).str.strip()
     typeable = s[(s != "-") & (s != "nan")]
     top = typeable.value_counts().head(top_n).index.tolist()
-    cmap = plt.get_cmap("tab20")
-    color_map = {lab: cmap(i % cmap.N) for i, lab in enumerate(top)}
+    # was tab20 (garish, not colourblind-safe); now muted Tol qualitative.
+    color_map = {lab: TOL_QUALITATIVE[i % len(TOL_QUALITATIVE)]
+                 for i, lab in enumerate(top)}
     color_map["other"] = "#555555"
-    color_map["untypeable"] = "#dddddd"
+    color_map["untypeable"] = TOL_PALE_GREY
     group = np.where(s.isin(top), s, np.where((s == "-") | (s == "nan"), "untypeable", "other"))
     return color_map, pd.Series(group, index=series.index)
 
@@ -424,11 +624,7 @@ def prepare(df):
 def savefig(fig, filename):
     path = os.path.join(OUTPUT_DIR, filename)
     w_in, h_in = fig.get_size_inches()
-    # px = w_in * DPI * h_in * DPI
     dpi = DPI
-    # if px > 120_000_000:  # safety cap to avoid OOM on very tall/wide figures
-    #     dpi = int(DPI * (120_000_000 / px) ** 0.5)
-    #     print(f"  (figure is {w_in:.0f}x{h_in:.0f}in; reducing dpi {DPI}->{dpi} to avoid OOM)")
     fig.savefig(path, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved: {path}")
@@ -458,7 +654,6 @@ def plot_score_by_st(df, st_order, score_col, color_map, title, score_word, file
     ax.set_yticklabels(st_order, fontweight="bold")
     ax.set_xlabel("Proportion of isolates")
     ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
-    # ax.set_title(title, loc="left", fontsize=14, fontweight="bold")
     for spine in ["top", "right"]:
         ax.spines[spine].set_visible(False)
 
@@ -497,7 +692,6 @@ def plot_resistance_virulence_scores(df, st_order):
         ax.set_xticklabels(["0", "0.25", "0.50", "0.75", "1.0"])
         ax.tick_params(axis="x", length=0)  # removes the small tick-mark dashes
         ax.set_xlabel("Proportion of isolates")
-        # ax.set_title(title, loc="left", fontsize=15, fontweight="bold", pad=14)
         ax.tick_params(axis="y", length=0)  # removes the small tick marks
         for spine in ["top", "right", "left"]:
             ax.spines[spine].set_visible(False)
@@ -584,7 +778,6 @@ def plot_score_distribution_bar(df, score_col, label_map, gradient_end,
     ax.set_xlabel(xlabel, fontweight="bold")
     ax.set_ylabel("# genomes")
     ax.set_ylim(0, max(counts) * 1.25)
-    # ax.set_title(title, loc="left", fontsize=14, fontweight="bold")
     for spine in ["top", "right"]:
         ax.spines[spine].set_visible(False)
 
@@ -597,7 +790,7 @@ def plot_pathotype_distribution(df, filename="pathotype_distribution.png"):
     / Unassigned) across the WHOLE dataset -- counts + % labelled above
     each bar, coloured with the same PATHOTYPE_COLORS used everywhere else
     in this script so it's visually consistent with the heatmap/legend."""
-    order = [p for p in ["hvKp", "Convergent", "MDR", "Unassigned"] if p in df["pathotype"].unique()]
+    order = [p for p in ["non-MDR cKp", "MDR-cKp", "hvKp", "Convergent", "Unassigned"] if p in df["pathotype"].unique()]
     counts = df["pathotype"].value_counts().reindex(order).fillna(0).astype(int)
     total = len(df)
     pcts = counts / total * 100
@@ -612,56 +805,11 @@ def plot_pathotype_distribution(df, filename="pathotype_distribution.png"):
     ax.set_xticklabels(order, fontweight="bold", fontsize=11)
     ax.set_ylabel("# genomes")
     ax.set_ylim(0, counts.max() * 1.25)
-    # ax.set_title("Pathotype distribution", loc="left", fontsize=14, fontweight="bold")
     for spine in ["top", "right"]:
         ax.spines[spine].set_visible(False)
 
     fig.tight_layout()
     savefig(fig, filename)
-
-
-# ============================================================================
-# TOP-N K/O LOCUS SUMMARY BAR CHARTS (whole-dataset, not split by ST)
-# Companion to plot_k/o_locus_diversity_stacked() further down, which show
-# locus composition PER ST. These instead answer "which loci dominate the
-# dataset overall": a single bar per one of the TOP_N_LOCI most frequent
-# locus calls, plus roll-up bars for every other typeable call ("other")
-# and untypeable genomes ("untypeable"). Reuses build_locus_palette() so
-# colours/definitions of "top", "other", "untypeable" match the stacked
-# by-ST composition plots exactly.
-# ============================================================================
-def plot_locus_top_bar(df, locus_col, title, filename, top_n=TOP_N_LOCI):
-    color_map, group_series = build_locus_palette(df[locus_col], top_n=top_n)
-    counts = group_series.value_counts().reindex(color_map.keys()).dropna().astype(int)
-    total = len(df)
-    pcts = counts / total * 100
-    colors = [color_map[c] for c in counts.index]
-
-    fig, ax = plt.subplots(figsize=(max(5, 1.3 * len(counts)), 4.5))
-    ax.bar(range(len(counts)), counts.values, color=colors, width=0.6, edgecolor="white")
-    for i, (c, p) in enumerate(zip(counts.values, pcts.values)):
-        ax.text(i, c + total * 0.012, f"n={c}\n({p:.1f}%)", ha="center", va="bottom", fontsize=9.5)
-
-    ax.set_xticks(range(len(counts)))
-    ax.set_xticklabels(counts.index, fontweight="bold", fontsize=11)
-    ax.set_ylabel("# genomes")
-    ax.set_ylim(0, counts.max() * 1.25)
-    # ax.set_title(title, loc="left", fontsize=14, fontweight="bold")
-    for spine in ["top", "right"]:
-        ax.spines[spine].set_visible(False)
-
-    fig.tight_layout()
-    savefig(fig, filename)
-
-
-def plot_k_locus_top_bar(df, top_n=TOP_N_LOCI):
-    plot_locus_top_bar(df, COL_K_LOCUS, f"Top {top_n} K loci (whole dataset)",
-                        "k_locus_top_bar.png", top_n=top_n)
-
-
-def plot_o_locus_top_bar(df, top_n=TOP_N_LOCI):
-    plot_locus_top_bar(df, COL_O_LOCUS, f"Top {top_n} O loci (whole dataset)",
-                        "o_locus_top_bar.png", top_n=top_n)
 
 
 # ============================================================================
@@ -698,8 +846,6 @@ def plot_cipro_prediction_by_st(df, st_order, filename="cipro_prediction_by_ST.p
     ax.set_yticklabels(st_order, fontweight="bold")
     ax.set_xlabel("Proportion of isolates")
     ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
-    # ax.set_title("Ciprofloxacin resistance prediction by ST", loc="left",
-                 # fontsize=14, fontweight="bold")
     for spine in ["top", "right"]:
         ax.spines[spine].set_visible(False)
 
@@ -736,8 +882,6 @@ def plot_cipro_mic_distribution(df, filename="cipro_mic_distribution.png"):
     ax.set_xticks(range(1, len(cats_present) + 1))
     ax.set_xticklabels(cats_present, fontweight="bold")
     ax.set_ylabel("Predicted MIC (mg/L, log2 scale)")
-    # ax.set_title("Predicted ciprofloxacin MIC by prediction call", loc="left",
-                 # fontsize=14, fontweight="bold")
     for spine in ["top", "right"]:
         ax.spines[spine].set_visible(False)
 
@@ -775,7 +919,7 @@ def stacked_bar(ax, df, st_order, group_col, color_map, title, show_labels=False
     # collisions between adjacent narrow columns that a left-aligned
     # horizontal title would cause
     ax.text(0.5, 1.01, title, rotation=90, ha="left", va="bottom",
-             fontsize=11, fontweight="bold", transform=ax.transAxes)
+             fontsize=15, fontweight="bold", transform=ax.transAxes)  # column title (Region/Pathotype)
     for spine in ax.spines.values():
         spine.set_visible(False)
 
@@ -791,7 +935,7 @@ def heatmap(ax, df, st_order, col_labels, prefix, cmap, totals_row=None):
 
     ax.imshow(mat, cmap=cmap, vmin=0, vmax=1, aspect="auto")
     ax.set_xticks(range(n_cols))
-    ax.set_xticklabels(col_labels, rotation=90, ha="center", fontsize=11, fontweight="bold")
+    ax.set_xticklabels(col_labels, rotation=90, ha="center", fontsize=15, fontweight="bold")  # gene column labels
     ax.xaxis.set_ticks_position("top")
     ax.xaxis.set_label_position("top")
     ax.tick_params(axis="x", which="major", length=0, pad=2)
@@ -817,7 +961,6 @@ def locus_legend(fig, color_map, anchor_xy, title, ncol):
     fig.legend(handles=handles, title=title, loc="upper left", bbox_to_anchor=anchor_xy,
                ncol=ncol, fontsize=10.5, title_fontsize=12.5, frameon=False,
                columnspacing=1.0, handlelength=1.4, handletextpad=0.5)
-
 
 
 def order_sts_by_clonal_group(df, st_order):
@@ -936,19 +1079,13 @@ def plot_genotype_heatmap(df, st_order):
     # alongside the ST labels -- e.g. "CG23" bracketing ST23/ST57/ST260 rows.
     st_order, cg_spans = order_sts_by_clonal_group(df, st_order)
     n_rows = len(st_order)
-    # k_color_map, df["K_locus_group"] = build_locus_palette(df[COL_K_LOCUS], top_n=20)
-    # o_color_map, df["O_locus_group"] = build_locus_palette(df[COL_O_LOCUS], top_n=20)
 
     # ---- figure layout budget (inches) ------------------------------
     top_margin_in = 1.55
     heatmap_in = 0.26 * n_rows + 1.1
     legend_gap_in = 0.35
-    row1_in = 1.35   # region / virulence colourbar / pathotype / host / AMR colourbar
-                     # -- all one row now that the K/O locus panels (and
-                     # their row-2 legends) are removed above
-    # row2_in = 1.05   # was: K-locus + O-locus legends -- restore this (and
-                       # add its height back into legend_block_in below) if
-                       # the K/O locus panels come back
+    row1_in = 1.35
+    # Legend row: region / pathotype / colourbars
     bottom_margin_in = 0.2
 
     legend_block_in = row1_in
@@ -959,26 +1096,17 @@ def plot_genotype_heatmap(df, st_order):
     y_heatmap_bottom = y_top - heatmap_in / fig_h
     y_row0 = y_heatmap_bottom - legend_gap_in / fig_h           # top of legend row
 
-    # ---- heatmap block: region | pathotype | host | vir | amr
-    # (K locus / O locus panels removed -- that diversity is now shown in
-    # the ST/CG -> K -> O alluvial diagrams instead. To bring the panels
-    # back: swap the GridSpec/ax_* lines below for the commented originals,
-    # and un-comment the k_color_map/o_color_map, ax_kloc/ax_oloc,
-    # stacked_bar(...), and locus_legend(...) lines further down.)
+    # Heatmap block: region | pathotype | virulence genes | AMR genes
     cg_margin = 0.19  # left margin reserved for CG brackets + "(n=, %)" labels
     gs = GridSpec(
-        2, 5, width_ratios=[1.3, 1.3, 1.1, len(VIR_COLS), len(AMR_COLS)],
-        # 2, 7, width_ratios=[1.3, 1.3, 1.3, 1.3, 1.1, len(VIR_COLS), len(AMR_COLS)],  # with K/O locus columns
+        2, 4, width_ratios=[1.8, 1.8, len(VIR_COLS), len(AMR_COLS)],
         height_ratios=[n_rows, 0.5], hspace=0.02, wspace=0.07,
         left=cg_margin, right=0.985, top=y_top, bottom=y_heatmap_bottom,
     )
     ax_region = fig.add_subplot(gs[0, 0])
     ax_path = fig.add_subplot(gs[0, 1])
-    # ax_kloc = fig.add_subplot(gs[0, 2])
-    # ax_oloc = fig.add_subplot(gs[0, 3])
-    ax_host = fig.add_subplot(gs[0, 2])
-    ax_vir = fig.add_subplot(gs[0, 3])
-    ax_amr = fig.add_subplot(gs[0, 4])
+    ax_vir = fig.add_subplot(gs[0, 2])
+    ax_amr = fig.add_subplot(gs[0, 3])
 
     # CG-bracket axis spans exactly up to the heatmap's left edge (cg_margin).
     # IMPORTANT: its y-range must match ax_region's actual row band -- NOT
@@ -990,12 +1118,8 @@ def plot_genotype_heatmap(df, st_order):
     ax_cg = fig.add_axes([0.0, region_pos.y0, cg_margin, region_pos.height])
     draw_st_and_cg_labels(ax_cg, st_order, cg_spans, n_rows, total_genomes=len(df))
 
-    stacked_bar(ax_region, df, st_order, "region", REGION_COLORS, "Geographical region", show_labels=False)
+    stacked_bar(ax_region, df, st_order, "region", REGION_COLORS, "Region", show_labels=False)
     stacked_bar(ax_path, df, st_order, "pathotype", PATHOTYPE_COLORS, "Pathotype")
-    # stacked_bar(ax_kloc, df, st_order, "K_locus_group", k_color_map, "K locus")
-    # stacked_bar(ax_oloc, df, st_order, "O_locus_group", o_color_map, "O locus")
-    # reads COL_HOST ("host_broad") directly -- guaranteed present by load_data()
-    stacked_bar(ax_host, df, st_order, COL_HOST, HOST_COLORS, "Host")
 
     blue_cmap = LinearSegmentedColormap.from_list("vir", ["#ffffff", "#08306b"])
     red_cmap = LinearSegmentedColormap.from_list("amr", ["#ffffff", "#67000d"])
@@ -1003,15 +1127,24 @@ def plot_genotype_heatmap(df, st_order):
     heatmap(ax_vir, df, st_order, list(VIR_COLS.keys()), "vir", blue_cmap, vir_totals)
     heatmap(ax_amr, df, st_order, list(AMR_COLS.keys()), "amr", red_cmap, amr_totals)
 
-    ax_vir_tot = fig.add_subplot(gs[1, 3])
-    ax_amr_tot = fig.add_subplot(gs[1, 4])
+    # Bold outline around the virulence and AMR gene panels so each block is
+    # easy to tell apart from the other and from the region/pathotype columns.
+    for _panel in (ax_vir, ax_amr):
+        for _sp in _panel.spines.values():
+            _sp.set_visible(True)
+            _sp.set_color("black")
+            _sp.set_linewidth(2.5)
+            _sp.set_zorder(6)
+
+    ax_vir_tot = fig.add_subplot(gs[1, 2])
+    ax_amr_tot = fig.add_subplot(gs[1, 3])
     for ax_tot, totals in [(ax_vir_tot, vir_totals), (ax_amr_tot, amr_totals)]:
         ax_tot.axis("off")
         ax_tot.set_xlim(-0.5, len(totals) - 0.5)
         ax_tot.set_ylim(0, 1)
         for j, (label, n) in enumerate(totals):
-            ax_tot.text(j, 0.95, str(n), ha="right", va="top", fontsize=11.5,
-                        rotation=45, rotation_mode="anchor")
+            ax_tot.text(j, 0.95, str(n), ha="right", va="top", fontsize=14,
+                        rotation=45, rotation_mode="anchor")  # per-gene totals (numbers below)
 
     # ---- legend block (single row) ----
     # region (wrapped into columns) / virulence colourbar (moved up here --
@@ -1019,43 +1152,37 @@ def plot_genotype_heatmap(df, st_order):
     # legends are gone) / pathotype / host / AMR colourbar
     region_handles = [mpatches.Patch(color=c, label=r) for r, c in REGION_COLORS.items()]
     path_handles = [mpatches.Patch(color=c, label=p) for p, c in PATHOTYPE_COLORS.items()]
-    host_handles = [mpatches.Patch(color=c, label=h) for h, c in HOST_COLORS.items()]
 
-    fig.legend(handles=region_handles, title="Geographical region", loc="upper left",
+    leg_region = fig.legend(handles=region_handles, title="Region", loc="upper left",
                bbox_to_anchor=(0.02, y_row0), ncol=3,
-               fontsize=12, title_fontsize=14, frameon=False, columnspacing=1.2)
-    fig.legend(handles=path_handles, title="Pathotype", loc="upper left",
-               bbox_to_anchor=(0.33, y_row0), ncol=2, fontsize=12, title_fontsize=14, frameon=False)
-    fig.legend(handles=host_handles, title="Host", loc="upper left",
-               bbox_to_anchor=(0.50, y_row0), ncol=2, fontsize=12, title_fontsize=14, frameon=False)
+               fontsize=13, title_fontsize=16, frameon=False, columnspacing=1.2)
+    leg_path = fig.legend(handles=path_handles, title="Pathotype", loc="upper left",
+               bbox_to_anchor=(0.34, y_row0), ncol=1, fontsize=12, title_fontsize=16,
+               frameon=False, labelspacing=0.3, handletextpad=0.5)  # single column: 5 pathotypes
+    # Bold every legend title so they match the colourbar captions
+    for _lg in (leg_region, leg_path):
+        _lg.get_title().set_fontweight("bold")
 
-    cbar_h = 0.016
-    caption_y = y_row0 - 0.18 * row1_in / fig_h
+    cbar_h = 0.022
+    caption_y = y_row0 - 0.20 * row1_in / fig_h
     cbar_y0 = y_row0 - 0.55 * row1_in / fig_h
+    cbar_caption_fs = 16                 # match the legend-title size (was 10.5)
 
-    # virulence colourbar -- sits beside the region legend, in the space
-    # freed up by removing the K/O locus row-2 legends
-    vir_x0, vir_w = 0.70, 0.14
+    # virulence colourbar -- wider now, moved left to fill the freed space
+    vir_x0, vir_w = 0.50, 0.22   # was 0.52, 0.18
     cbar_ax_v = fig.add_axes([vir_x0, cbar_y0, vir_w, cbar_h])
     fig.colorbar(plt.cm.ScalarMappable(cmap=blue_cmap), cax=cbar_ax_v, orientation="horizontal")
     fig.text(vir_x0, caption_y, "Virulence-gene prevalence",
-              fontsize=10.5, fontweight="bold", ha="left", va="bottom")
+              fontsize=cbar_caption_fs, fontweight="bold", ha="left", va="bottom")
 
-    # AMR colourbar, top right of the row
-    amr_x0, amr_w = 0.87, 0.11
+    # AMR colourbar, right of the row -- widened to match
+    amr_x0, amr_w = 0.76, 0.22   # was 0.78, 0.17
     cbar_ax_r = fig.add_axes([amr_x0, cbar_y0, amr_w, cbar_h])
     fig.colorbar(plt.cm.ScalarMappable(cmap=red_cmap), cax=cbar_ax_r, orientation="horizontal")
     fig.text(amr_x0, caption_y, "AMR-gene prevalence",
-              fontsize=10.5, fontweight="bold", ha="left", va="bottom")
-
-    # row 2 (K-locus + O-locus legends) removed along with the K/O locus
-    # panels above -- restore both, plus row2_in/y_row1 in the layout
-    # section above, if those panels come back:
-    # locus_legend(fig, k_color_map, (0.19, y_row1), "K locus (top 20 + other/untypeable)", ncol=9)
-    # locus_legend(fig, o_color_map, (0.53, y_row1), "O locus (top 20 + other/untypeable)", ncol=7)
+              fontsize=cbar_caption_fs, fontweight="bold", ha="left", va="bottom")
 
     savefig(fig, "genotype_heatmap_summary.png")
-
 
 
 # ============================================================================
@@ -1126,70 +1253,19 @@ def plot_carbapenemase_distribution(df, st_order):
     savefig(fig, "carbapenemase_distribution.png")
 
 
-def plot_locus_composition_by_st(df, st_order, locus_col, title, filename, top_n=20):
-    """Stacked bar chart: for each ST, the proportion of genomes carrying
-    each of the top_n most common locus types (+ 'other'/'untypeable'),
-    coloured distinctly per type -- shows composition, not just a count,
-    so you can see WHICH loci dominate each lineage, not just how many."""
-    n = len(st_order)
-    color_map, group_series = build_locus_palette(df[locus_col], top_n=top_n)
-    df = df.copy()
-    df["_locus_group"] = group_series
-
-    n_genomes = [len(df[df["ST_group"] == st]) for st in st_order]
-
-    fig, ax = plt.subplots(figsize=(11, 0.30 * n + 1.6))
-    for i, st in enumerate(st_order):
-        sub = df[df["ST_group"] == st]
-        total = len(sub)
-        left = 0
-        for cat, color in color_map.items():
-            frac = (sub["_locus_group"] == cat).sum() / total if total else 0
-            if frac > 0:
-                ax.barh(i, frac, left=left, color=color, height=0.82)
-                left += frac
-
-    ax.set_ylim(-0.6, n - 0.4)
-    ax.set_xlim(0, 1)
-    ax.invert_yaxis()
-    ax.set_yticks(range(n))
-    ax.set_yticklabels([f"{st} (n={n_genomes[i]})" for i, st in enumerate(st_order)],
-                        fontweight="bold")
-    ax.tick_params(axis="y", length=0)
-    ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
-    ax.set_xlabel("Proportion of isolates", fontweight="bold")
-    # ax.set_title(title, loc="left", fontsize=15, fontweight="bold", pad=12)
-    for spine in ["top", "right"]:
-        ax.spines[spine].set_visible(False)
-
-    handles = [mpatches.Patch(color=c, label=l) for l, c in color_map.items()]
-    fig.legend(handles=handles, title=title.split(" ")[0] + " type", loc="upper left",
-               bbox_to_anchor=(1.01, 1.0), ncol=2, fontsize=8.5, title_fontsize=10.5,
-               frameon=False, columnspacing=1.0, handlelength=1.3)
-
-    fig.tight_layout(rect=[0, 0, 0.85, 1])
-    savefig(fig, filename)
-
-
-def plot_k_locus_diversity_stacked(df, st_order):
-    plot_locus_composition_by_st(df, st_order, COL_K_LOCUS,
-                                  "K-locus composition by ST lineage",
-                                  "k_locus_composition_by_ST.png", top_n=20)
-
-
-def plot_o_locus_diversity_stacked(df, st_order):
-    plot_locus_composition_by_st(df, st_order, COL_O_LOCUS,
-                                  "O-locus composition by ST lineage",
-                                  "o_locus_composition_by_ST.png", top_n=20)
-
-
 # ============================================================================
 # ESBL gene-family classification (mirrors classify_carbapenemase)
 # ============================================================================
 ESBL_COLORS = {
-    "CTX-M": "#3f9684", "SHV": "#473b78", "TEM": "#ec4899",
-    "OXA": "#9cd2ec", "VEB": "#f4c01e", "multiple": "#3a6c9a",
-    "other": "#888888", "none": "#c9c9c9",
+    # was: TEM "#ec4899" (magenta), VEB "#f4c01e" (glary yellow).
+    "CTX-M": TOL_TEAL,
+    "SHV": TOL_INDIGO,
+    "TEM": TOL_ROSE,
+    "OXA": TOL_CYAN,
+    "VEB": TOL_SAND,
+    "multiple": TOL_WINE,
+    "other": "#888888",     # mid-grey, kept distinct from pale 'none'
+    "none": TOL_PALE_GREY,
 }
 ESBL_ORDER = ["CTX-M", "SHV", "TEM", "OXA", "VEB", "multiple", "other", "none"]
 KNOWN_ESBL_FAMILIES = {"CTX": "CTX-M", "SHV": "SHV", "TEM": "TEM", "OXA": "OXA", "VEB": "VEB"}
@@ -1586,9 +1662,10 @@ def report_locus_confidence_summary(df):
 # PER_ST thinning hides, not repeat it.
 # ============================================================================
 CG_CATEGORY_COLORS = {
-    "Hypervirulent clonal group": "#2C6FBB",   # blue
-    "Other/unassigned": "#8c8c8c",             # grey
-    "MDR clonal group": "#c0392b",             # red
+    # was: Hvir "#2C6FBB", MDR "#c0392b" (harsh red).
+    "Hypervirulent clonal group": TOL_BLUE,
+    "Other/unassigned": "#8c8c8c",
+    "MDR clonal group": TOL_ROSE,
 }
 CG_CATEGORY_ORDER = ["Hypervirulent clonal group", "Other/unassigned", "MDR clonal group"]
 CG_CATEGORY_LABELS = {
@@ -1740,11 +1817,16 @@ def plot_cg_genome_counts_bar(df, summary=None, break_low=None, break_high=None,
     savefig(fig, filename)
 
 
+# Same colours as PATHOTYPE_COLORS so the pathotype figures agree.
 PATHOTYPE_CG_COLORS = {
-    "hvKp": "#c0392b", "Convergent": "#8e44ad",
-    "MDR": "#2980b9", "Unassigned": "#a6a6a6",
+    "non-MDR cKp": PATH_NONMDR,
+    "MDR-cKp": PATH_MDR,
+    "hvKp": PATH_HV,
+    "Convergent": PATH_CONV,
+    "Unassigned": PATH_UNASSN,
+    # "cKp": TOL_GREY,   # replaced by the non-MDR cKp / MDR-cKp split above
 }
-PATHOTYPE_CG_ORDER = ["hvKp", "Convergent", "MDR", "Unassigned"]
+PATHOTYPE_CG_ORDER = ["non-MDR cKp", "MDR-cKp", "hvKp", "Convergent", "Unassigned"]
 
 def plot_pathotype_by_clonal_group(df, min_group_n=10):
     """Stacked bar chart of pathotype composition per clonal group,
@@ -1795,8 +1877,6 @@ def plot_pathotype_by_clonal_group(df, min_group_n=10):
     ax.set_yticklabels(["0%", "25%", "50%", "75%", "100%"])
     ax.set_ylabel("Proportion (%)", fontweight="bold", fontsize=12)
     ax.set_xlabel("Clonal group", fontweight="bold", fontsize=12)
-    # ax.set_title("Pathotype Distribution across Clonal Groups", loc="left",
-                 # fontsize=16, fontweight="bold", pad=40)
     for spine in ["top", "right"]:
         ax.spines[spine].set_visible(False)
     ax.tick_params(axis="x", length=0)
@@ -1869,14 +1949,13 @@ def get_st_palette(labels):
     used elsewhere in this script (RES_COLORS/VIR_SCORE_COLORS '0' category);
     every other label is drawn from tab20/tab20b in the order given, the
     same two-colormap-stacking trick used by build_locus_palette() above."""
-    cmap1, cmap2 = plt.get_cmap("tab20"), plt.get_cmap("tab20b")
+    # was tab20/tab20b; now muted Tol qualitative, 'Other' fixed grey.
     color_map, i = {}, 0
     for lab in labels:
         if lab == "Other":
-            color_map[lab] = "#a6a6a6"
+            color_map[lab] = TOL_GREY
             continue
-        cmap, idx = (cmap1, i) if i < 20 else (cmap2, i - 20)
-        color_map[lab] = cmap(idx % cmap.N)
+        color_map[lab] = TOL_QUALITATIVE[i % len(TOL_QUALITATIVE)]
         i += 1
     return color_map
 
@@ -1922,10 +2001,20 @@ def plot_st_distribution_waffle(df, top_n=TOP_N_STS,
     ax.set_ylim(-0.7, grid_dim - 0.3)
     ax.set_aspect("equal")
     ax.axis("off")
-    # ax.set_title(f"Top {top_n} sequence types", fontsize=15, fontweight="bold")
 
-    handles = [mpatches.Patch(color=colors[l], label=f"{p:.2f}% {l}")
-               for l, p in zip(labels, pcts)]
+    legend_order = [label for label in labels if label != "Other"]
+    if "Other" in labels:
+        legend_order.append("Other")
+
+    counts_by_label = dict(zip(labels, values))
+    pcts_by_label = dict(zip(labels, pcts))
+    handles = [
+        mpatches.Patch(
+            color=colors[label],
+            label=f"{label}: n={counts_by_label[label]} ({pcts_by_label[label]:.2f}%)",
+        )
+        for label in legend_order
+    ]
     ax.legend(handles=handles, loc="center left", bbox_to_anchor=(1.05, 0.5),
               fontsize=9.5, frameon=False, ncol=1, handlelength=1.2)
 
@@ -1950,7 +2039,6 @@ def plot_st_distribution_barchart(df, top_n=TOP_N_STS,
     ax.invert_yaxis()
     ax.set_xlim(0, max(pcts) * 1.18)
     ax.set_xlabel("Percentage of isolates (%)")
-    # ax.set_title(f"Top {top_n} sequence types", loc="left", fontsize=14, fontweight="bold")
     for spine in ["top", "right"]:
         ax.spines[spine].set_visible(False)
     ax.tick_params(axis="y", length=0)
@@ -1972,6 +2060,7 @@ def plot_st_distribution_barchart(df, top_n=TOP_N_STS,
 KEEP_COLUMNS_FOR_ANALYSIS = [
     "assembly",
     "collected_by",
+    "bioproject",
     "lat_lon",
     "collection_year",
     "country",
@@ -2025,13 +2114,11 @@ KEEP_COLUMNS_FOR_ANALYSIS = [
     "K_type",
     "O_locus",
     "O_type",
+    "K_locus_confidence",
+    "O_locus_confidence",
     # v3.2.0+ ciprofloxacin module -- absent (silently skipped, see
     # save_updated_metadata's "missing columns" warning) on v3.1.3 input
-    "Ciprofloxacin_prediction",
-    "Ciprofloxacin_MIC_prediction",
-    "cipro_mic",
-    "cipro_qrdr_count",
-    "cipro_pmqr_count",
+
 ]
 
 
@@ -2076,231 +2163,6 @@ def save_updated_metadata(df, filename="Merged_kleborate_metadata.tsv",
 # which O type".
 # ============================================================================
 
-def _alluvial_keep_top_n(df, col, n):
-    """Keep only rows whose value in `col` is one of the n most common
-    values in that column -- everything else is dropped from the diagram
-    rather than pooled into an 'Other' node."""
-    top_values = df[col].astype(str).value_counts().head(n).index
-    return df[df[col].astype(str).isin(top_values)]
-
-
-def _alluvial_palette(labels):
-    """Distinct tab20/tab20b colour per label, in the order given (same
-    two-colormap-stacking trick used by get_st_palette())."""
-    cmap1, cmap2 = plt.get_cmap("tab20"), plt.get_cmap("tab20b")
-    color_map = {}
-    for i, lab in enumerate(labels):
-        cmap, idx = (cmap1, i) if i < 20 else (cmap2, i - 20)
-        color_map[lab] = cmap(idx % cmap.N)
-    return color_map
-
-
-def _alluvial_node_positions(counts_ordered, gap=0.012):
-    """counts_ordered: [(label, count), ...] sorted top-to-bottom. Returns
-    {label: (y_top, y_bottom)}, stacked from y=1.0 down to ~0, with `gap`
-    of empty space between each node."""
-    total = sum(c for _, c in counts_ordered)
-    n = len(counts_ordered)
-    avail = 1.0 - gap * max(n - 1, 0)
-    positions, y = {}, 1.0
-    for label, count in counts_ordered:
-        h = avail * (count / total) if total else 0.0
-        positions[label] = (y, y - h)
-        y = y - h - gap
-    return positions
-
-
-def _sankey_ribbon(ax, x0, y0_top, y0_bot, x1, y1_top, y1_bot, color, alpha=0.55):
-    """One smooth Sankey ribbon between a left node's (x0, y0_top..y0_bot)
-    slice and a right node's (x1, y1_top..y1_bot) slice."""
-    xm = (x0 + x1) / 2
-    verts = [
-        (x0, y0_top), (xm, y0_top), (xm, y1_top), (x1, y1_top),
-        (x1, y1_bot), (xm, y1_bot), (xm, y0_bot), (x0, y0_bot),
-        (x0, y0_top),
-    ]
-    codes = [Path.MOVETO, Path.CURVE4, Path.CURVE4, Path.CURVE4,
-             Path.LINETO, Path.CURVE4, Path.CURVE4, Path.CURVE4,
-             Path.CLOSEPOLY]
-    patch = mpatches.PathPatch(Path(verts, codes), facecolor=color,
-                                edgecolor="none", alpha=alpha, lw=0)
-    ax.add_patch(patch)
-
-
-def _draw_alluvial_column_pair(ax, df, col_a, col_b, order_a, order_b,
-                                pos_a, pos_b, x_a, x_b, ribbon_color_map):
-    """Draw every ribbon linking column-a nodes to column-b nodes,
-    coloured by the column-b (destination) palette. Each node's slots are
-    filled in the other column's top-to-bottom order -- the usual trick
-    for minimising ribbon crossings."""
-    ct = pd.crosstab(df[col_a], df[col_b])
-    left_used = {a: 0.0 for a in order_a}
-    right_used = {b: 0.0 for b in order_b}
-
-    for a in order_a:
-        if a not in ct.index or ct.loc[a].sum() == 0:
-            continue
-        total_a = ct.loc[a].sum()
-        ay_top, ay_bot = pos_a[a]
-        a_height = ay_top - ay_bot
-
-        for b in order_b:
-            if b not in ct.columns:
-                continue
-            count = int(ct.loc[a, b])
-            if count <= 0:
-                continue
-            by_top, by_bot = pos_b[b]
-            b_height = by_top - by_bot
-            total_b = ct[b].sum()
-
-            a_h = a_height * (count / total_a)
-            b_h = b_height * (count / total_b) if total_b else 0.0
-
-            y0_top = ay_top - left_used[a]
-            y0_bot = y0_top - a_h
-            left_used[a] += a_h
-
-            y1_top = by_top - right_used[b]
-            y1_bot = y1_top - b_h
-            right_used[b] += b_h
-
-            _sankey_ribbon(ax, x_a, y0_top, y0_bot, x_b, y1_top, y1_bot,
-                           ribbon_color_map[b])
-
-
-def _draw_alluvial_nodes(ax, positions, x, color_map, counts, total,
-                          label_side="left", width=0.045, fontsize=8.5,
-                          text_bbox=False):
-    """Draw one column of node rectangles + 'label (n=, %)' text labels.
-    text_bbox=True adds a translucent white box behind the label -- use
-    this for the MIDDLE column, since its labels sit on top of ribbons on
-    both sides."""
-    for label, (y_top, y_bot) in positions.items():
-        color = color_map.get(label, "#999999")
-        ax.add_patch(mpatches.Rectangle(
-            (x - width / 2, y_bot), width, y_top - y_bot,
-            facecolor=color, edgecolor="white", linewidth=0.6, zorder=3,
-        ))
-        n = counts.get(label, 0)
-        pct = 100 * n / total if total else 0
-        text = f"{label}  (n={n}, {pct:.1f}%)"
-        ha = "right" if label_side == "left" else "left"
-        dx = -width * 0.9 if label_side == "left" else width * 0.9
-        kwargs = {}
-        if text_bbox:
-            kwargs["bbox"] = dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.7)
-        ax.text(x + dx, (y_top + y_bot) / 2, text, ha=ha, va="center",
-                fontsize=fontsize, fontweight="bold", zorder=4, **kwargs)
-
-
-def plot_locus_alluvial(df, group_col, group_label, filename,
-                         k_col=COL_K_TYPE, o_col=COL_O_TYPE, col_kind="type",
-                         top_n_group=TOP_N_STS, top_n_k=TOP_N_LOCI,
-                         top_n_o=TOP_N_O, gap=0.012):
-    """Three-column alluvial/Sankey diagram: group_col (ST or clonal
-    group) -> K column -> O column.
-
-    group_col    : "ST" or "clonal_group" -- the leftmost node column.
-    group_label  : human-readable column header, e.g. "ST lineage" or
-                   "clonal group".
-    k_col/o_col  : which Kleborate columns to use for the middle/right
-                   columns -- COL_K_TYPE/COL_O_TYPE (K/O antigen type) or
-                   COL_K_LOCUS/COL_O_LOCUS (K/O locus, e.g. "KL1"/"O1v1").
-    col_kind     : "type" or "locus" -- just controls the column headers
-                   and title text ("K type"/"O type" vs "K locus"/"O locus").
-    top_n_group  : max distinct group_col categories shown.
-    top_n_k/o    : max distinct K-column / O-column categories shown.
-    Genomes outside any of these top-N cuts are dropped -- no "Other".
-    """
-    work = df.copy()
-    work[group_col] = work[group_col].astype(str)
-    work = _alluvial_keep_top_n(work, group_col, top_n_group)
-    work = _alluvial_keep_top_n(work, k_col, top_n_k)
-    work = _alluvial_keep_top_n(work, o_col, top_n_o)
-    if work.empty:
-        print(f"  [skip] {filename} -- no genomes left after top-N filtering")
-        return
-
-    group_counts = work[group_col].value_counts()
-    k_counts = work[k_col].astype(str).value_counts()
-    o_counts = work[o_col].astype(str).value_counts()
-
-    order_group = list(group_counts.index)
-    order_k = list(k_counts.index)
-    order_o = list(o_counts.index)
-
-    group_color_map = _alluvial_palette(order_group)
-    k_color_map = _alluvial_palette(order_k)
-    o_color_map = _alluvial_palette(order_o)
-
-    pos_group = _alluvial_node_positions(list(group_counts.items()), gap=gap)
-    pos_k = _alluvial_node_positions(list(k_counts.items()), gap=gap)
-    pos_o = _alluvial_node_positions(list(o_counts.items()), gap=gap)
-
-    n_rows_max = max(len(order_group), len(order_k), len(order_o))
-    fig_h = max(7, 0.34 * n_rows_max + 2.2)
-    fig, ax = plt.subplots(figsize=(15, fig_h))
-
-    x_group, x_k, x_o = 0.0, 1.0, 2.0
-    node_w = 0.045
-    k_header, o_header = f"K {col_kind}", f"O {col_kind}"
-
-    # ribbons first (so nodes + labels draw on top of them)
-    _draw_alluvial_column_pair(ax, work, group_col, k_col, order_group, order_k,
-                                pos_group, pos_k, x_group, x_k, k_color_map)
-    _draw_alluvial_column_pair(ax, work, k_col, o_col, order_k, order_o,
-                                pos_k, pos_o, x_k, x_o, o_color_map)
-
-    total = len(work)
-    _draw_alluvial_nodes(ax, pos_group, x_group, group_color_map, group_counts, total,
-                          label_side="left", width=node_w, fontsize=9)
-    _draw_alluvial_nodes(ax, pos_k, x_k, k_color_map, k_counts, total,
-                          label_side="right", width=node_w, fontsize=8, text_bbox=True)
-    _draw_alluvial_nodes(ax, pos_o, x_o, o_color_map, o_counts, total,
-                          label_side="right", width=node_w, fontsize=8)
-
-    for x, label in [(x_group, group_label), (x_k, k_header), (x_o, o_header)]:
-        ax.text(x, 1.035, label, ha="center", va="bottom", fontsize=13, fontweight="bold")
-
-    # ax.set_title(f"K/O-{col_kind} diversity across {group_label}s", loc="left",
-                 # fontsize=15, fontweight="bold", pad=18)
-    ax.set_xlim(-1.5, 3.4)
-    ax.set_ylim(-0.02, 1.08)
-    ax.axis("off")
-
-    fig.tight_layout()
-    savefig(fig, filename)
-
-
-def plot_st_locus_alluvial(df):
-    """ST -> K type -> O type alluvial diagram: top 20 STs, top 20 K
-    types, top 10 O types, no 'Other' node."""
-    plot_locus_alluvial(df, COL_ST, "Sequence type", "ST_KO_type_alluvial.png",
-                         k_col=COL_K_TYPE, o_col=COL_O_TYPE, col_kind="type")
-
-
-def plot_cg_locus_alluvial(df):
-    """Clonal group -> K type -> O type alluvial diagram: top 20 clonal
-    groups, top 20 K types, top 10 O types, no 'Other' node."""
-    plot_locus_alluvial(df, "clonal_group", "clonal group", "CG_KO_type_alluvial.png",
-                         k_col=COL_K_TYPE, o_col=COL_O_TYPE, col_kind="type")
-
-
-def plot_st_klocus_alluvial(df):
-    """ST -> K locus -> O locus alluvial diagram: top 20 STs, top 20 K
-    loci, top 10 O loci, no 'Other' node."""
-    plot_locus_alluvial(df, COL_ST, "Sequence type", "ST_KO_locus_alluvial.png",
-                         k_col=COL_K_LOCUS, o_col=COL_O_LOCUS, col_kind="locus")
-
-
-def plot_cg_klocus_alluvial(df):
-    """Clonal group -> K locus -> O locus alluvial diagram: top 20 clonal
-    groups, top 20 K loci, top 10 O loci, no 'Other' node."""
-    plot_locus_alluvial(df, "clonal_group", "clonal group", "CG_KO_locus_alluvial.png",
-                         k_col=COL_K_LOCUS, o_col=COL_O_LOCUS, col_kind="locus")
-
-
 # ============================================================================
 # NEW FIGURE -- K locus / O locus composition by ST (bubble plot)
 # STs with < MIN_GENOMES_PER_ST genomes are excluded entirely (same filter
@@ -2313,221 +2175,6 @@ def plot_cg_klocus_alluvial(df):
 # ST-level plot (plot_k_o_locus_by_st_bubble) and the clonal-group-level
 # plot (plot_k_o_locus_by_clonal_group_bubble) further below.
 # ============================================================================
-def _nice_bubble_legend_values(max_n):
-    """Pick human-friendly legend values that top out near max_n, the same
-    way the reference figure's 'Counts:' legend does -- always anchored
-    with a small '10' dot first so low-count bubbles stay readable/
-    calibratable, plus up to 3 larger, evenly-spaced nice numbers."""
-    step = max(max_n, 1) / 3
-    magnitude = 10 ** np.floor(np.log10(step)) if step >= 1 else 1
-    nice_steps = [1, 2, 2.5, 5, 10]
-    step_norm = step / magnitude
-    nice = min(nice_steps, key=lambda x: abs(x - step_norm))
-    step_nice = max(1, round(nice * magnitude))
-    vals = [step_nice, step_nice * 2, step_nice * 3]
-    if vals[0] > 15:
-        vals = [10] + vals
-    return vals
-
-
-def _locus_sort_key(label):
-    m = re.match(r"[A-Za-z]+(\d+)", str(label))
-    return int(m.group(1)) if m else 10 ** 9
-
-
-def _draw_locus_bubble_panel(ax, sub, locus_col, y_order, color, top_n, title,
-                              group_col="ST_group"):
-    s = sub[locus_col].astype(str).str.strip()
-    # value_counts() is already sorted descending by frequency -- keep that
-    # order as-is (rather than re-sorting numerically by KL/OL number) so
-    # the most common loci appear first/left, with "unknown" always last.
-    top = s.value_counts().head(top_n).index.tolist()
-    group = np.where(s.isin(top), s, "unknown")
-    has_other = (group == "unknown").any()
-    x_order = top + (["unknown"] if has_other else [])
-
-    counts = (pd.DataFrame({group_col: sub[group_col].values, "locus_group": group})
-              .groupby([group_col, "locus_group"]).size().reset_index(name="n"))
-    max_n = int(counts["n"].max()) if len(counts) else 1
-    size_scale = 900 / max_n
-
-    for _, row in counts.iterrows():
-        x = x_order.index(row["locus_group"])
-        y = y_order.index(row[group_col])
-        ax.scatter(x, y, s=row["n"] * size_scale, color=color, alpha=0.85,
-                   edgecolor="white", linewidth=0.6, zorder=3)
-
-    # n= totals per locus category (summed across every group shown), so
-    # the K-locus/O-locus axis reads how many genomes carry each call, not
-    # just its relative bubble sizes.
-    locus_totals = counts.groupby("locus_group")["n"].sum()
-    x_labels = [f"{lab}  (n={int(locus_totals.get(lab, 0))})" for lab in x_order]
-
-    ax.set_xticks(range(len(x_order)))
-    ax.set_xticklabels(x_labels, rotation=90, fontsize=13.5, fontweight="bold")
-    ax.tick_params(axis="both", labelsize=13.5)
-    ax.set_xlim(-0.6, len(x_order) - 0.4)
-    ax.set_ylim(-0.6, len(y_order) - 0.4)
-    ax.invert_yaxis()
-    ax.grid(axis="both", color="#eeeeee", linewidth=0.6, zorder=0)
-    ax.set_axisbelow(True)
-    for spine in ax.spines.values():
-        spine.set_visible(False)
-    # ax.set_title(title, loc="left", fontsize=11, fontweight="bold")
-
-    legend_vals = _nice_bubble_legend_values(max_n)
-    handles = [plt.scatter([], [], s=v * size_scale, color=color, alpha=0.85,
-                            edgecolor="white", linewidth=0.6, label=str(v))
-               for v in legend_vals]
-    ax.legend(handles=handles, title="Counts:", loc="lower left",
-              bbox_to_anchor=(0.0, 1.02), ncol=len(handles), frameon=False,
-              fontsize=14, title_fontsize=15, handletextpad=1.0,
-              columnspacing=1.8, borderaxespad=0)
-
-
-def plot_k_o_locus_by_st_bubble(df, st_order, min_n=MIN_GENOMES_PER_ST,
-                                 filename="k_o_locus_by_ST_bubble.png"):
-    """Two-panel bubble plot: K locus (left, orange) and O locus (right,
-    blue) composition per ST, restricted to STs with >= min_n genomes.
-    Mirrors the reference figure's layout (one row per ST shared across
-    both panels, bubble area = genome count, top-of-panel 'Counts:' size
-    legend).
-
-    Only genomes with a confident ("Typeable") K_locus_confidence AND
-    O_locus_confidence call are included -- untypeable/low-confidence
-    ("unknown (KLxx)"/"unknown (OLxx)", blank, '-', etc.) calls are
-    dropped before plotting, so bubble sizes/positions reflect only
-    high-confidence locus assignments. ST rows are then re-ordered by
-    descending genome count WITHIN this typeable-only subset (not the
-    unfiltered ST_group counts), and any ST left with zero typeable
-    genomes after filtering is dropped from the plot entirely.
-    """
-    sts = [s for s in st_order if s != "Other"]
-    if not sts:
-        print(f"  [skip] {filename} -- no ST has >= {min_n} genomes")
-        return
-    sub_all = df[df["ST_group"].isin(sts)].copy()
-
-    # Keep only genomes with a confident (Typeable) call for BOTH loci,
-    # so the same subset/row order is used consistently in both panels.
-    k_conf = sub_all[COL_K_CONF].astype(str).str.strip() if COL_K_CONF in sub_all.columns else pd.Series("", index=sub_all.index)
-    o_conf = sub_all[COL_O_CONF].astype(str).str.strip() if COL_O_CONF in sub_all.columns else pd.Series("", index=sub_all.index)
-    sub = sub_all[(k_conf == "Typeable") & (o_conf == "Typeable")].copy()
-    if sub.empty:
-        print(f"  [skip] {filename} -- no genomes with Typeable K and O locus calls")
-        return
-
-    # Descending order by genome count WITHIN the typeable-only subset
-    # (value_counts() already sorts descending) -- STs with 0 typeable
-    # genomes are simply absent from this index, i.e. dropped.
-    y_order = list(sub["ST_group"].value_counts().index)
-
-    n_k = min(TOP_N_K_LOCUS_BUBBLE, sub[COL_K_LOCUS].nunique())
-    n_o = min(TOP_N_O_LOCUS_BUBBLE, sub[COL_O_LOCUS].nunique())
-    # width ratio roughly proportional to number of x categories on each side
-    width_k = max(5.5, 0.5 * (n_k + 1))
-    width_o = max(3.6, 0.5 * (n_o + 1))
-    fig_h = max(5.5, 0.4 * len(y_order) + 2.4)
-
-    fig, (ax_k, ax_o) = plt.subplots(
-        1, 2, figsize=(width_k + width_o, fig_h), sharey=True,
-        gridspec_kw={"width_ratios": [width_k, width_o], "wspace": 0.08},
-    )
-
-    _draw_locus_bubble_panel(ax_k, sub, COL_K_LOCUS, y_order, BUBBLE_K_COLOR,
-                              TOP_N_K_LOCUS_BUBBLE, "", group_col="ST_group")
-    _draw_locus_bubble_panel(ax_o, sub, COL_O_LOCUS, y_order, BUBBLE_O_COLOR,
-                              TOP_N_O_LOCUS_BUBBLE, "", group_col="ST_group")
-
-    # n= totals per ST (genomes shown in this plot), appended to the
-    # y-axis sequence-type labels.
-    y_counts = sub["ST_group"].value_counts()
-    y_labels = [f"{st}  (n={int(y_counts.get(st, 0))})" for st in y_order]
-
-    ax_k.set_yticks(range(len(y_order)))
-    ax_k.set_yticklabels(y_labels, fontweight="bold", fontsize=13)
-    ax_k.set_ylabel("Sequence type", fontsize=14, fontweight="bold")
-    ax_k.set_xlabel("K locus", fontsize=14, fontweight="bold")
-    ax_o.set_xlabel("O locus", fontsize=14, fontweight="bold")
-    ax_o.tick_params(axis="y", left=False)
-
-    # fig.suptitle(f"K and O locus composition by ST (ST\u2265{min_n} genomes, Typeable calls only)",
-                 # x=0.01, ha="left", fontsize=16, fontweight="bold", y=0.96)
-    fig.subplots_adjust(top=0.88, bottom=0.30, wspace=0.08)
-    savefig(fig, filename)
-
-
-def plot_k_o_locus_by_clonal_group_bubble(df, min_n=MIN_GENOMES_PER_ST,
-                                           filename="k_o_locus_by_clonal_group_bubble.png"):
-    """Two-panel bubble plot: K locus (left, orange) and O locus (right,
-    blue) composition per CLONAL GROUP, restricted to clonal groups with
-    >= min_n genomes. Same layout/logic as plot_k_o_locus_by_st_bubble,
-    just grouped by the "clonal_group" column (see assign_clonal_group())
-    instead of ST_group. The "Unassigned" bucket is excluded, mirroring
-    how the ST version excludes "Other".
-
-    Only genomes with a confident ("Typeable") K_locus_confidence AND
-    O_locus_confidence call are included -- see plot_k_o_locus_by_st_bubble
-    for the rationale. Clonal-group rows are re-ordered by descending
-    genome count WITHIN this typeable-only subset, and any CG left with
-    zero typeable genomes after filtering is dropped from the plot.
-
-    Requires assign_clonal_group(df) to have been run first so df has a
-    "clonal_group" column.
-    """
-    cg_counts_all = df["clonal_group"].value_counts()
-    cgs = [cg for cg in cg_counts_all.index
-           if cg != "Unassigned" and cg_counts_all[cg] >= min_n]
-    if not cgs:
-        print(f"  [skip] {filename} -- no clonal group has >= {min_n} genomes")
-        return
-    sub_all = df[df["clonal_group"].isin(cgs)].copy()
-
-    # Keep only genomes with a confident (Typeable) call for BOTH loci.
-    k_conf = sub_all[COL_K_CONF].astype(str).str.strip() if COL_K_CONF in sub_all.columns else pd.Series("", index=sub_all.index)
-    o_conf = sub_all[COL_O_CONF].astype(str).str.strip() if COL_O_CONF in sub_all.columns else pd.Series("", index=sub_all.index)
-    sub = sub_all[(k_conf == "Typeable") & (o_conf == "Typeable")].copy()
-    if sub.empty:
-        print(f"  [skip] {filename} -- no genomes with Typeable K and O locus calls")
-        return
-
-    # Descending order by genome count WITHIN the typeable-only subset.
-    y_order = list(sub["clonal_group"].value_counts().index)
-
-    n_k = min(TOP_N_K_LOCUS_BUBBLE, sub[COL_K_LOCUS].nunique())
-    n_o = min(TOP_N_O_LOCUS_BUBBLE, sub[COL_O_LOCUS].nunique())
-    width_k = max(5.5, 0.5 * (n_k + 1))
-    width_o = max(3.6, 0.5 * (n_o + 1))
-    fig_h = max(5.5, 0.4 * len(y_order) + 2.4)
-
-    fig, (ax_k, ax_o) = plt.subplots(
-        1, 2, figsize=(width_k + width_o, fig_h), sharey=True,
-        gridspec_kw={"width_ratios": [width_k, width_o], "wspace": 0.08},
-    )
-
-    _draw_locus_bubble_panel(ax_k, sub, COL_K_LOCUS, y_order, BUBBLE_K_COLOR,
-                              TOP_N_K_LOCUS_BUBBLE, "", group_col="clonal_group")
-    _draw_locus_bubble_panel(ax_o, sub, COL_O_LOCUS, y_order, BUBBLE_O_COLOR,
-                              TOP_N_O_LOCUS_BUBBLE, "", group_col="clonal_group")
-
-    # n= totals per clonal group (genomes shown in this plot), appended to
-    # the y-axis clonal-group labels.
-    y_counts = sub["clonal_group"].value_counts()
-    y_labels = [f"{cg}  (n={int(y_counts.get(cg, 0))})" for cg in y_order]
-
-    ax_k.set_yticks(range(len(y_order)))
-    ax_k.set_yticklabels(y_labels, fontweight="bold", fontsize=13)
-    ax_k.set_ylabel("Clonal group", fontsize=14, fontweight="bold")
-    ax_k.set_xlabel("K locus", fontsize=14, fontweight="bold")
-    ax_o.set_xlabel("O locus", fontsize=14, fontweight="bold")
-    ax_o.tick_params(axis="y", left=False)
-
-    # fig.suptitle(f"K and O locus composition by clonal group (CG\u2265{min_n} genomes, Typeable calls only)",
-                 # x=0.01, ha="left", fontsize=16, fontweight="bold", y=0.96)
-    fig.subplots_adjust(top=0.88, bottom=0.30, wspace=0.08)
-    savefig(fig, filename)
-
-
 # ============================================================================
 # NEW FIGURE -- O/K serotype composition by isolation source
 # Top TOP_N_O_SEROTYPE O types + top TOP_N_K_SEROTYPE K types (rest ->
@@ -2604,8 +2251,6 @@ def plot_serotype_by_source(df, source_col="isolation_source_clean",
     ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
     ax.set_yticklabels(["0%", "25%", "50%", "75%", "100%"], fontsize=12)
     ax.set_ylabel("Proportion of isolates", fontsize=13, fontweight="bold")
-    # ax.set_title("Distribution of O and K serotypes by isolation source", loc="left",
-                 # fontsize=16, fontweight="bold", pad=14)
     for spine in ["top", "right"]:
         ax.spines[spine].set_visible(False)
     ax.set_xlim(-0.65, x[-1] + 0.65)
@@ -2708,9 +2353,6 @@ def plot_siderophore_mucosity_by_serotype(df, top_n=TOP_N_SEROTYPE_VIR,
     for spine in ["top", "right", "left"]:
         ax.spines[spine].set_visible(False)
 
-    # ax.set_title(f"Siderophores and mucosity by top {top_n} O and K serotypes", loc="left",
-                 # fontsize=18, fontweight="bold", pad=16)
-
     handles = [mpatches.Patch(color=SIDEROPHORE_COLORS[g], label=g) for g in gene_labels]
     ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.02, 1.0),
               fontsize=15, frameon=True, edgecolor="#999999", framealpha=1,
@@ -2795,18 +2437,19 @@ ICEKP_EXPECTED_YBT = {
 ICEKP10_LINEAGES = {1, 12, 17}
 
 CARGO_COLORS = {
-    "ybt only":         "#c0c9e2",
-    "ybt + clb":        "#017165",
-    "ybt + iro + rmpA": "#8c2d04",
-    "none":             "#e8e8e8",
+    # was: ybt+clb "#017165", ybt+iro+rmpA "#8c2d04".
+    "ybt only":         "#C6DBEF",   # light blue (keeps the ybt family blue)
+    "ybt + clb":        TOL_GREEN,
+    "ybt + iro + rmpA": TOL_WINE,
+    "none":             "#E8E8E8",
 }
 
 # Qualitative palette for individual ICEKp variants in the by-ST bars.
 ICEKP_PALETTE = [
     "#1f5fa0", "#3a8fd1", "#7fbde3", "#017165", "#4ba58c",
-    "#bfa14a", "#f2a65a", "#ee2e3d", "#a50f15", "#8c2d04",
+    "#bfa14a", "#f2a65a", "#cc5c3a", "#9e3a2f", "#8c2d04",
     "#6a1b8a", "#b07aa1", "#7a5a19", "#555555", "#999999",
-]
+]  # neon "#ee2e3d"/"#a50f15" softened to muted terracotta/brick
 
 # ICEKp variant palette.
 #
@@ -2843,7 +2486,7 @@ ICEKP_FIG_COLORS = {
     "ICEKp20": "#000077",   # navy
     "ICEKp21": "#66bb55",   # light green
     "ICEKp22": "#aa7744",   # brown
-    "unknown structure": "#000000",
+    "unknown structure": "#4D4D4D",   # softened from pure black
 }
 
 
@@ -3367,8 +3010,6 @@ def plot_icekp_by_st(df, st_order, filename="icekp_variant_by_ST.png"):
     ax.set_xlim(0, 100)
     ax.set_xticks([0, 25, 50, 75, 100])
     ax.set_xlabel("% of genomes", fontsize=12, fontweight="bold")
-    # ax.set_title("ICEKp structural variant by sequence type", loc="left",
-                 # fontsize=15, fontweight="bold", pad=14)
     for s in ("top", "right", "left"):
         ax.spines[s].set_visible(False)
     ax.tick_params(axis="y", length=0)
@@ -3407,8 +3048,6 @@ def plot_icekp_cargo_bar(df, filename="icekp_cargo_class.png"):
     ax.invert_yaxis()
     ax.set_xlim(0, max(vals) * 1.22)
     ax.set_xlabel("Number of genomes", fontsize=12, fontweight="bold")
-    # ax.set_title("Virulence gene cargo carried on ICEKp", loc="left",
-                 # fontsize=15, fontweight="bold", pad=12)
     ax.text(0, -0.9, "ICEKp1 additionally encodes iro + rmpA; ICEKp10 "
                      "additionally encodes the ~51 kbp clb locus. "
                      "All other structures are ybt-only.",
@@ -3441,8 +3080,6 @@ def plot_ybt_lineage_bar(df, top_n=15, filename="ybt_lineage_distribution.png"):
     ax.set_yticklabels(counts.index, fontsize=11, fontweight="bold")
     ax.invert_yaxis()
     ax.set_xlabel("Number of genomes", fontsize=12, fontweight="bold")
-    # ax.set_title("Yersiniabactin lineage distribution", loc="left",
-                 # fontsize=15, fontweight="bold", pad=12)
     for s in ("top", "right", "left"):
         ax.spines[s].set_visible(False)
     ax.tick_params(axis="y", length=0)
@@ -3555,7 +3192,6 @@ def plot_cg_ybt_overview(df, cg_col=None, min_genomes=10, site_col=None,
     ax_a.tick_params(axis="y", length=0, labelleft=False)
     for s in ("top", "right", "left"):
         ax_a.spines[s].set_visible(False)
-    # ax_a.set_title("A", loc="left", fontsize=19, fontweight="bold", pad=10)
 
     # ---- panel (b): CG x ybt lineage bubbles -------------------------------
     max_n, pts = 1, []
@@ -3591,7 +3227,6 @@ def plot_cg_ybt_overview(df, cg_col=None, min_genomes=10, site_col=None,
     ax_b.tick_params(axis="y", length=0, labelleft=False)
     for s in ("top", "right", "left", "bottom"):
         ax_b.spines[s].set_visible(False)
-    # ax_b.set_title("B", loc="left", fontsize=19, fontweight="bold", pad=10)
     ax_b.text(0.5, -0.085, "*associated with ICE$Kp$10", transform=ax_b.transAxes,
               ha="center", va="top", fontsize=tick_fontsize - 1, style="italic")
 
@@ -3633,7 +3268,6 @@ def plot_cg_ybt_overview(df, cg_col=None, min_genomes=10, site_col=None,
     ax_c2.spines["top"].set_color("#e8112d")
     for s in ("right", "left", "bottom"):
         ax_c2.spines[s].set_visible(False)
-    # ax_c.set_title("C", loc="left", fontsize=19, fontweight="bold", pad=28)
 
     # ---- shared ICEKp legend ----------------------------------------------
     def _sortkey(v):
@@ -3651,7 +3285,6 @@ def plot_cg_ybt_overview(df, cg_col=None, min_genomes=10, site_col=None,
                handlelength=1.6)
 
     savefig(fig, filename)
-
 
 
 def plot_icekp_cg_matrix(df, cg_col=None, min_genomes=10, site_col=None,
@@ -3871,7 +3504,7 @@ def plot_icekp_cg_matrix(df, cg_col=None, min_genomes=10, site_col=None,
 
 CONVERGENCE_RES_MIN = 1   # resistance_score >= this
 CONVERGENCE_VIR_MIN = 3   # virulence_score >= this
-CONVERGENCE_SHADE = "#7b2d8e"
+CONVERGENCE_SHADE = PATH_CONV   # single source of truth: identical Okabe-Ito vermilion to the Convergent pathotype colour (was TOL_PURPLE / "#7b2d8e")
 
 
 def _convergence_offsets(k, radius=0.055):
@@ -3964,43 +3597,99 @@ def _draw_convergence_panel_a(ax_a, work):
     for s in ("top", "right"):
         ax_a.spines[s].set_visible(False)
     n_conv = int(work["is_convergent"].sum())
-    # ax_a.set_title(f"A   Genomes by exact score  (n = {len(work)})",
-                   # loc="left", fontsize=13.5, fontweight="bold", pad=12)
     ax_a.text(3.45, 5.42, f"Convergence\n{n_conv} genomes "
                           f"({100 * n_conv / len(work):.1f}%)",
               ha="right", va="top", fontsize=10.5, fontweight="bold",
               color=CONVERGENCE_SHADE, zorder=5)
 
     path_handles = [mpatches.Patch(color=PATHOTYPE_COLORS[p], label=p)
-                    for p in ("Convergent", "hvKp", "MDR", "Unassigned")]
+                    for p in ("Convergent", "hvKp", "MDR-cKp", "non-MDR cKp", "Unassigned")
+                    if p in PATHOTYPE_COLORS]
     ax_a.legend(handles=path_handles, loc="upper left", bbox_to_anchor=(0.0, -0.12),
                 ncol=4, fontsize=10, frameon=False, title=None)
 
 
-def _draw_convergence_panel_b(ax_b, conv_sts, group_col):
+def _draw_convergence_panel_b(ax_b, work, conv_sts, group_col,
+                              panel_label=None, show_caption=True):
     """Draw the 'STs ranked by convergent-genome count' bar chart (panel B)
-    onto the given Axes. Shared by plot_convergence_lattice() (combined
-    figure) and plot_convergence_panel_b() (standalone figure)."""
-    y = np.arange(len(conv_sts))
-    ax_b.barh(y, conv_sts["n_genomes"], height=0.68, color="#e2e2e2",
-              label="all genomes in ST", zorder=2)
-    ax_b.barh(y, conv_sts["n_convergent_genomes"], height=0.68,
-              color=CONVERGENCE_SHADE, label="convergent genomes", zorder=3)
-    for i, (_, r) in enumerate(conv_sts.iterrows()):
-        ax_b.text(r["n_genomes"] * 1.03, i,
-                  f"{int(r['n_convergent_genomes'])}/{int(r['n_genomes'])}",
-                  va="center", fontsize=9.5, fontweight="bold")
-    ax_b.set_yticks(y)
-    ax_b.set_yticklabels(conv_sts[group_col], fontsize=10.5, fontweight="bold")
-    ax_b.invert_yaxis()
-    ax_b.set_xlim(0, conv_sts["n_genomes"].max() * 1.25)
-    ax_b.set_xlabel("# genomes", fontsize=12, fontweight="bold")
-    ax_b.tick_params(axis="y", length=0)
-    for s in ("top", "right", "left"):
+    onto the given Axes -- vertical bars of CONVERGENT genomes per ST,
+    stacked and coloured by aerobactin (iuc) lineage (same styling as
+    PANEL D / plot_convergent_st_by_iuc()), each bar labelled
+    "<n convergent>/<n genomes in that ST>" above it, and ST tick labels
+    coloured by curated backbone (red = MDR-associated CG,
+    blue = hypervirulence-associated CG, black = neither). Shared by
+    plot_convergence_lattice() (combined figure) and
+    plot_convergence_panel_b() (standalone figure). panel_label (e.g. "b)")
+    is only drawn when given; show_caption=False drops the explanatory
+    caption text (e.g. when it will instead go in a manuscript figure
+    legend) -- both default to the standalone image's original look."""
+    st_order_b = conv_sts[group_col].tolist()
+    totals = dict(zip(conv_sts[group_col], conv_sts["n_genomes"]))
+    conv_totals = dict(zip(conv_sts[group_col], conv_sts["n_convergent_genomes"]))
+
+    conv_work = work[work["is_convergent"] & work[group_col].isin(st_order_b)].copy()
+    if "Aerobactin" in conv_work.columns:
+        conv_work["iuc"] = conv_work["Aerobactin"].apply(iuc_lineage)
+    else:
+        conv_work["iuc"] = "None"
+
+    # Convergence (virulence_score >= 3) is carried by aerobactin in this
+    # dataset, so "None" is dropped exactly as in plot_convergent_st_by_iuc();
+    # if some future dataset has a convergent genome with no iuc call, it
+    # falls back to a single grey "None" segment instead of vanishing.
+    iuc_present = _iuc_order(set(conv_work["iuc"]))
+    iuc_present = [i for i in iuc_present if i != "None"] or ["None"]
+    palette = plt.cm.tab20(np.linspace(0, 1, max(len(iuc_present), 1)))
+    iuc_colors = {lin: ("#bbbbbb" if lin == "None" else palette[i])
+                  for i, lin in enumerate(iuc_present)}
+
+    counts = (conv_work.groupby([group_col, "iuc"]).size().unstack(fill_value=0)
+                        .reindex(index=st_order_b, columns=iuc_present, fill_value=0))
+
+    hv_sts, mdr_sts = set(), set()
+    if "is_HV_ST" in work.columns:
+        hv_sts = set(work.loc[work["is_HV_ST"] == True, group_col])
+    if "is_MDR_ST" in work.columns:
+        mdr_sts = set(work.loc[work["is_MDR_ST"] == True, group_col])
+
+    xs = np.arange(len(st_order_b))
+    bottom = np.zeros(len(st_order_b))
+    for lin in iuc_present:
+        vals = counts[lin].values.astype(float)
+        label = lin if lin in ("None", "iucOther") else f"$\\it{{{lin[:3]}}}${lin[3:]}"
+        ax_b.bar(xs, vals, bottom=bottom, color=iuc_colors[lin],
+                 edgecolor="black", linewidth=0.5, width=0.68,
+                 label=label, zorder=2)
+        bottom += vals
+
+    top_pad = max(bottom.max(), 1) * 0.03
+    for i, st in enumerate(st_order_b):
+        ax_b.text(i, bottom[i] + top_pad,
+                  f"{int(conv_totals[st])}/{int(totals[st])}",
+                  ha="center", va="bottom", fontsize=9, fontweight="bold")
+
+    ax_b.set_xticks(xs)
+    ax_b.set_xticklabels(st_order_b, rotation=45, ha="right", fontsize=10,
+                         fontweight="bold")
+    for tick, st in zip(ax_b.get_xticklabels(), st_order_b):
+        tick.set_color("#d62728" if st in mdr_sts
+                       else ("#1f4e9c" if st in hv_sts else "black"))
+    ax_b.set_ylabel("Convergent genomes (#)", fontsize=12, fontweight="bold")
+    ax_b.set_ylim(0, max(bottom.max() * 1.22, 2))
+    ax_b.yaxis.set_major_locator(MaxNLocator(integer=True))
+    for s in ("top", "right"):
         ax_b.spines[s].set_visible(False)
-    # ax_b.set_title("B   Sequence types containing convergent genomes",
-                   # loc="left", fontsize=13.5, fontweight="bold", pad=12)
-    ax_b.legend(loc="lower right", fontsize=10, frameon=False)
+    ax_b.legend(frameon=False, fontsize=9.5, loc="upper right",
+               title="aerobactin lineage", title_fontsize=9.5)
+    if show_caption:
+        ax_b.text(0.0, -0.32,
+                  "ST label colour: red = MDR-associated CG,  "
+                  "blue = hypervirulence-associated CG,  black = neither.\n"
+                  "Bar labels = convergent genomes / total genomes in that ST.",
+                  transform=ax_b.transAxes, fontsize=8, color="#444444", va="top")
+    if panel_label:
+        ax_b.text(-0.08, 1.06, panel_label, transform=ax_b.transAxes,
+                  fontsize=16, fontweight="bold", ha="left", va="bottom")
 
 
 def plot_convergence_panel_a(df, group_col=None,
@@ -4023,8 +3712,10 @@ def plot_convergence_panel_a(df, group_col=None,
 def plot_convergence_panel_b(df, group_col=None, top_n_st=15,
                              filename="convergence_lattice_panel_b.png"):
     """Standalone version of panel (b) only -- STs ranked by convergent-
-    genome count -- saved as its own PNG so it can be reused/recombined
-    into a different multi-panel figure later."""
+    genome count, drawn as vertical bars stacked/coloured by aerobactin
+    (iuc) lineage with convergent/total genome-count labels -- saved as its
+    own PNG so it can be reused/recombined into a different multi-panel
+    figure later."""
     group_col = group_col or COL_ST
     work, agg = summarize_convergence(df, group_col)
     if work is None:
@@ -4040,9 +3731,9 @@ def plot_convergence_panel_b(df, group_col=None, top_n_st=15,
         return
 
     fig, ax_b = plt.subplots(
-        figsize=(9, max(6.5, 0.34 * max(len(conv_sts), 8) + 3.2)))
-    fig.subplots_adjust(left=0.20, right=0.96, top=0.90, bottom=0.13)
-    _draw_convergence_panel_b(ax_b, conv_sts, group_col)
+        figsize=(max(7.5, 0.55 * len(conv_sts) + 3.0), 6.4))
+    fig.subplots_adjust(left=0.10, right=0.97, top=0.93, bottom=0.30)
+    _draw_convergence_panel_b(ax_b, work, conv_sts, group_col)
     savefig(fig, filename)
 
 
@@ -4055,10 +3746,11 @@ def plot_convergence_lattice(df, group_col=None, top_n_st=15,
         bubble area is the number of GENOMES with exactly those scores, and
         the printed number is that count. Nothing is averaged, so the genomes
         inside the shaded quadrant ARE the convergent genomes.
-    (b) Sequence types ranked by convergent-genome count, drawn against their
-        total size so you can see whether an ST is wholly convergent or has a
-        convergent subpopulation. These are the same numbers as the
-        n_convergent_genomes column of convergence_by_ST.tsv.
+    (b) Sequence types ranked by convergent-genome count, drawn as vertical
+        bars stacked/coloured by aerobactin (iuc) lineage (same styling as
+        PANEL D / plot_convergent_st_by_iuc()), each bar labelled
+        "<convergent>/<total in ST>". These are the same numbers as the
+        n_convergent_genomes / n_genomes columns of convergence_by_ST.tsv.
 
     This combined two-panel figure is built from the same drawing helpers
     (_draw_convergence_panel_a / _draw_convergence_panel_b) used by the
@@ -4077,23 +3769,26 @@ def plot_convergence_lattice(df, group_col=None, top_n_st=15,
                 .head(top_n_st))
 
     has_panel_b = not conv_sts.empty
-    fig = plt.figure(figsize=(15 if has_panel_b else 9,
-                              max(6.5, 0.34 * max(len(conv_sts), 8) + 3.2)))
+    panel_b_w = max(7.5, 0.55 * len(conv_sts) + 3.0) if has_panel_b else 0
+    fig = plt.figure(figsize=(7.8 + panel_b_w if has_panel_b else 8.2, 6.6))
     gs = fig.add_gridspec(1, 2 if has_panel_b else 1,
-                          width_ratios=[1.25, 1] if has_panel_b else [1],
-                          wspace=0.30, left=0.07, right=0.97,
-                          top=0.88, bottom=0.13)
+                          width_ratios=[7.8, panel_b_w] if has_panel_b else [1],
+                          wspace=0.32, left=0.05, right=0.97,
+                          top=0.88, bottom=0.16)
     ax_a = fig.add_subplot(gs[0, 0])
     _draw_convergence_panel_a(ax_a, work)
+    ax_a.text(-0.08, 1.06, "a)", transform=ax_a.transAxes,
+              fontsize=16, fontweight="bold", ha="left", va="bottom")
 
     if has_panel_b:
         ax_b = fig.add_subplot(gs[0, 1])
-        _draw_convergence_panel_b(ax_b, conv_sts, group_col)
+        # Panel-B caption dropped here (kept on the standalone image) -- the
+        # combined figure is meant to go straight into a manuscript with its
+        # own figure legend, so the explanation belongs there instead.
+        _draw_convergence_panel_b(ax_b, work, conv_sts, group_col,
+                                  panel_label="b)", show_caption=False)
 
     savefig(fig, filename)
-
-
-
 
 
 def plot_convergence_scatter(df, group_col=None, min_genomes=10, label_top_n=10,
@@ -4191,14 +3886,12 @@ def plot_convergence_scatter(df, group_col=None, min_genomes=10, label_top_n=10,
     # The key now lives in the footnote below, which has the full figure width.
     ax.set_xlabel("Mean resistance score", fontsize=13, fontweight="bold")
     ax.set_ylabel("Mean virulence score", fontsize=13, fontweight="bold")
-    # ax.set_title("Antimicrobial resistance vs virulence by sequence type",
-                 # loc="left", fontsize=16, fontweight="bold", pad=14)
     ax.grid(True, linewidth=0.4, color="#eeeeee", zorder=0)
     ax.set_axisbelow(True)
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
 
-    order = [p for p in ("Convergent", "hvKp", "MDR", "Unassigned")
+    order = [p for p in ("Convergent", "hvKp", "MDR-cKp", "non-MDR cKp", "Unassigned")
              if p in set(agg_plot["pathotype"])]
     path_handles = [plt.Line2D([], [], marker="o", linestyle="",
                                markerfacecolor=PATHOTYPE_COLORS[p],
@@ -4421,7 +4114,6 @@ def report_icekp_transmission(df, st_col=None, cg_col=None, site_col=None,
         cg_breadth.to_csv(os.path.join(OUTPUT_DIR, "icekp_host_breadth_by_CG.tsv"),
                           sep="\t", index=False)
 
-
     # ---- STs with evidence of repeated integration -------------------------
     per_st = (pos.groupby(st_col)
                  .agg(n_genomes=("icekp_variant", "size"),
@@ -4565,8 +4257,6 @@ def plot_icekp_acquisition_regression(df, st_col=None, site_col=None,
     ax_a.set_ylim(-4, 104)
     ax_a.set_xlabel("Genomes per ST", fontsize=13, fontweight="bold")
     ax_a.set_ylabel("% of ST that is $ybt$-positive", fontsize=13, fontweight="bold")
-    # ax_a.set_title("A   $ybt$ carriage vs sampling depth", loc="left",
-                   # fontsize=14, fontweight="bold", pad=10)
 
     ax_b.scatter(reg["n_genomes"], reg["n_events"], s=32, color="#882255",
                  edgecolor="#4c1230", linewidth=0.5, alpha=0.75, zorder=3)
@@ -4587,8 +4277,6 @@ def plot_icekp_acquisition_regression(df, st_col=None, site_col=None,
     ax_b.set_xlabel("Genomes per ST", fontsize=13, fontweight="bold")
     ax_b.set_ylabel("Unique $ybt$ acquisition events", fontsize=13,
                     fontweight="bold")
-    # ax_b.set_title("B   Acquisition discovery vs sampling depth", loc="left",
-                   # fontsize=14, fontweight="bold", pad=10)
 
     for ax in (ax_a, ax_b):
         ax.grid(True, linewidth=0.4, color="#eeeeee", zorder=0)
@@ -4637,8 +4325,6 @@ def plot_icekp_host_breadth(df, st_col=None, site_col=None, top_n=22,
     ax.set_xlim(0, breadth["n_host_STs"].max() * 1.35)
     ax.set_xlabel("Number of distinct chromosomal STs", fontsize=13,
                   fontweight="bold")
-    # ax.set_title("Host range of each ICE$Kp$ structural variant", loc="left",
-                 # fontsize=15, fontweight="bold", pad=12)
     ax.tick_params(axis="y", length=0)
     ax.tick_params(axis="x", labelsize=11.5)
     for s in ("top", "right", "left"):
@@ -4951,9 +4637,6 @@ def plot_icekp_structure_schematic(df, scale_by="genes", expand_cargo=True,
     ax.set_ylim(y_scale - 0.55, track_ys[0] + bar_h * 3.6
                 + 0.34 * len(header_lines[0]) + 0.7)
     ax.axis("off")
-    # ax.set_title("Structure of ICE$Kp$: a chromosomal vehicle for $ybt$ "
-                 # "and its cargo", loc="left", fontsize=title_fontsize,
-                 # fontweight="bold", pad=16)
     if unit_kb:
         foot = ("Arrow widths are CDS lengths and all tracks share one kb "
                 "scale, so track lengths are comparable.")
@@ -5055,9 +4738,6 @@ def plot_ybt_allele_variation(df, filename="ybt_allele_variation.png"):
     cbar = fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02)
     cbar.set_label("% of genomes with an imperfect allele call (*)",
                    fontsize=11, fontweight="bold")
-    # ax.set_title("$ybt$ allele variation by ICE$Kp$ structure\n"
-                 # "numbers = distinct alleles;  red border = truncated protein "
-                 # "detected", loc="left", fontsize=14.5, fontweight="bold", pad=42)
 
     fig.tight_layout()
     savefig(fig, filename)
@@ -5332,9 +5012,6 @@ def plot_kpvp_structure_schematic(df, expand_genes=True, gene_fontsize=11,
     ax.set_xlim(-0.02, 1.14)
     ax.set_ylim(y + row_gap * 0.30, track_ys[0] + bar_h * 2.55 + 1.5)
     ax.axis("off")
-    # ax.set_title("Structure of the Klebsiella virulence plasmid (KpVP): the "
-                 # "inter-lineage vehicle for $iuc$/$iro$/$rmp$",
-                 # loc="left", fontsize=title_fontsize, fontweight="bold", pad=16)
     ax.text(0.0, y + row_gap * 0.48,
             "Canonical KpVP-1/KpVP-2 virulence regions (arrow widths per gene, "
             "not to scale; plasmid backbone not drawn).\n"
@@ -5374,8 +5051,6 @@ def _panel_route_by_locus(ax, df, tag="A", title_fontsize=14.5, tick_fontsize=12
     ax.set_xlabel("Genomes carrying the locus", fontsize=label_fontsize,
                   fontweight="bold")
     ttl = f"{tag}   " if tag else ""
-    # ax.set_title(f"{ttl}Acquisition route by virulence locus", loc="left",
-                 # fontsize=title_fontsize, fontweight="bold", pad=10)
     ax.tick_params(axis="y", length=0)
     if show_legend:
         ax.legend(fontsize=11, frameon=False, loc="lower right")
@@ -5427,8 +5102,6 @@ def _panel_score_composition(ax, df, tag="B", title_fontsize=14.5,
                        fontsize=tick_fontsize)
     ax.set_ylabel("Genomes", fontsize=label_fontsize, fontweight="bold")
     ttl = f"{tag}   " if tag else ""
-    # ax.set_title(f"{ttl}Virulence score composition, by resistance score",
-                 # loc="left", fontsize=title_fontsize, fontweight="bold", pad=10)
     if show_legend:
         ax.legend(fontsize=9.5, frameon=False, ncol=2, loc="upper left",
                   bbox_to_anchor=(0.0, 0.88))
@@ -5471,8 +5144,6 @@ def _panel_route_by_st(ax, df, tag="C", top_n_st=14, title_fontsize=14.5,
     ax.set_ylabel("% of ST carrying \u22651 locus", fontsize=label_fontsize,
                   fontweight="bold")
     ttl = f"{tag}   " if tag else ""
-    # ax.set_title(f"{ttl}Acquisition route by sequence type", loc="left",
-                 # fontsize=title_fontsize, fontweight="bold", pad=10)
     if show_legend:
         ax.legend(fontsize=11.5, frameon=False, ncol=2, loc="upper right")
     ax.grid(axis="y", linewidth=0.4, color="#eeeeee")
@@ -5534,14 +5205,1977 @@ def plot_virulence_acquisition_routes(df, top_n_st=14,
     _panel_score_composition(fig.add_subplot(gs[0, 1]), df, tag="B")
     _panel_route_by_st(fig.add_subplot(gs[1, :]), df, tag="C", top_n_st=top_n_st)
 
-    # fig.suptitle("Chromosomal and plasmid routes to virulence gene carriage",
-                 # x=0.07, ha="left", fontsize=19, fontweight="bold", y=0.965)
     savefig(fig, filename)
 
 
 # ============================================================================
+# K/O LOCUS COMBINATION HEATMAP -- which O:K combinations occur in the dataset
+# A direct view of co-occurring Kaptive K locus (KL) and O locus (OL) calls,
+# so the authors can examine the specific O/K combinations present and discuss
+# them against published serology / experimental findings. Only confident
+# ("Typeable") K AND O calls are counted. Correct Kaptive nomenclature is used
+# throughout (rows = KL.. with the modal K type in brackets; cols = OL.. /
+# O-antigen locus names). A companion TSV lists EVERY combination with counts
+# and the representative K type / O type for cross-reference to serotypes.
+# ============================================================================
+# ============================================================================
+# K:O COMBINATIONS BY LINEAGE -- STs grouped under clonal-group brackets
+# (same row layout as the genotype heatmap). ST is the stable unit; the CG
+# bracket groups related STs. Four complementary representations, replacing the
+# two stand-alone lineage heatmaps above.
+# ============================================================================
+def _confident_source_st_ko_data(df):
+    """Return rows with Typeable K and O calls and usable plot categories."""
+    required = [
+        "isolation_source_clean", COL_ST, COL_K_LOCUS, COL_O_TYPE,
+        COL_K_CONF, COL_O_CONF,
+    ]
+    missing = [col for col in required if col not in df.columns]
+    if missing:
+        raise ValueError(f"Cannot create K/O plots; missing columns: {missing}")
+
+    k_conf = df[COL_K_CONF].fillna("").astype(str).str.strip()
+    o_conf = df[COL_O_CONF].fillna("").astype(str).str.strip()
+    confident = (k_conf == "Typeable") & (o_conf == "Typeable")
+    data = df.loc[confident, required[:4]].copy()
+
+    def clean_categories(series):
+        values = series.astype("string").str.strip()
+        values = values.mask(
+            values.isna() | values.isin(["", "-", "nan", "None"]),
+            "Unknown/Not reported",
+        )
+        return values.astype(str)
+
+    for col in required[:4]:
+        data[col] = clean_categories(data[col])
+
+    print(
+        f"K/O plots: using {len(data)} genomes with both calls Typeable; "
+        f"excluding {len(df) - len(data)}."
+    )
+    return data
+
+
+def plot_source_st_kl_otype_alluvial(
+    df,
+    top_sources=6,
+    top_st=12,
+    top_kl=12,
+    top_o=8,
+    filename="source_ST_KL_Otype_alluvial.png",
+):
+    """Create an Isolation source -> ST -> K locus -> O type alluvial plot."""
+    data = _confident_source_st_ko_data(df)
+    if data.empty:
+        print("  [skip] alluvial plot -- no genomes with both K and O Typeable")
+        return
+
+    stages = [
+        ("isolation_source_clean", top_sources, "Other sources"),
+        (COL_ST, top_st, "Other STs"),
+        (COL_K_LOCUS, top_kl, "Other KLs"),
+        (COL_O_TYPE, top_o, "Other O types"),
+    ]
+
+    # Pool less frequent categories at each axis to keep the figure readable.
+    for col, n_top, other_label in stages:
+        top_values = data[col].value_counts().head(n_top).index
+        data[col] = data[col].where(data[col].isin(top_values), other_label)
+
+    stage_cols = [item[0] for item in stages]
+    stage_names = ["Isolation source", "ST", "K locus", "O type"]
+    category_orders = [
+        data[col].value_counts().index.tolist() for col in stage_cols
+    ]
+    category_ranks = [
+        {category: rank for rank, category in enumerate(order)}
+        for order in category_orders
+    ]
+
+    total = len(data)
+    if total == 0:
+        return
+
+    # Use one count-to-height scale across all four axes so ribbon widths
+    # consistently represent genome counts.
+    gap = 0.008
+    max_categories = max(len(order) for order in category_orders)
+    unit_height = (0.98 - gap * max(max_categories - 1, 0)) / total
+    node_bounds = []
+
+    for col, order in zip(stage_cols, category_orders):
+        counts = data[col].value_counts().to_dict()
+        bounds = {}
+        y = 0.01
+        for category in order:
+            height = counts[category] * unit_height
+            bounds[category] = (y, y + height)
+            y += height + gap
+        node_bounds.append(bounds)
+
+    x_positions = [0.04, 0.34, 0.64, 0.94]
+    node_width = 0.018
+    fig, ax = plt.subplots(figsize=(17, 10))
+
+    edge_table_rows = []
+
+    for stage_index in range(len(stage_cols) - 1):
+        left_col = stage_cols[stage_index]
+        right_col = stage_cols[stage_index + 1]
+
+        edges = (
+            data.groupby([left_col, right_col], observed=True)
+            .size()
+            .reset_index(name="n")
+        )
+        edges["_left_order"] = edges[left_col].map(
+            category_ranks[stage_index]
+        )
+        edges["_right_order"] = edges[right_col].map(
+            category_ranks[stage_index + 1]
+        )
+        edges = edges.sort_values(["_left_order", "_right_order"])
+
+        left_cursor = {
+            category: node_bounds[stage_index][category][0]
+            for category in category_orders[stage_index]
+        }
+        right_cursor = {
+            category: node_bounds[stage_index + 1][category][0]
+            for category in category_orders[stage_index + 1]
+        }
+
+        for row in edges.itertuples(index=False):
+            source = getattr(row, left_col)
+            target = getattr(row, right_col)
+            count = int(row.n)
+            height = count * unit_height
+
+            source_top = left_cursor[source]
+            source_bottom = source_top + height
+            left_cursor[source] = source_bottom
+
+            target_top = right_cursor[target]
+            target_bottom = target_top + height
+            right_cursor[target] = target_bottom
+
+            x0 = x_positions[stage_index] + node_width / 2
+            x1 = x_positions[stage_index + 1] - node_width / 2
+            curve = (x1 - x0) * 0.45
+
+            vertices = [
+                (x0, source_top),
+                (x0 + curve, source_top),
+                (x1 - curve, target_top),
+                (x1, target_top),
+                (x1, target_bottom),
+                (x1 - curve, target_bottom),
+                (x0 + curve, source_bottom),
+                (x0, source_bottom),
+                (x0, source_top),
+            ]
+            codes = [
+                Path.MOVETO,
+                Path.CURVE4, Path.CURVE4, Path.CURVE4,
+                Path.LINETO,
+                Path.CURVE4, Path.CURVE4, Path.CURVE4,
+                Path.CLOSEPOLY,
+            ]
+
+            target_rank = category_ranks[stage_index + 1][target]
+            color = TOL_QUALITATIVE[target_rank % len(TOL_QUALITATIVE)]
+            ax.add_patch(
+                mpatches.PathPatch(
+                    Path(vertices, codes),
+                    facecolor=color,
+                    edgecolor="none",
+                    alpha=0.30,
+                    zorder=1,
+                )
+            )
+
+            edge_table_rows.append({
+                "from_axis": stage_names[stage_index],
+                "from_category": source,
+                "to_axis": stage_names[stage_index + 1],
+                "to_category": target,
+                "n_genomes": count,
+                "pct_of_confident_cohort": round(100 * count / total, 2),
+            })
+
+    # Draw category blocks and their labels over the ribbons.
+    for stage_index, (col, order) in enumerate(
+        zip(stage_cols, category_orders)
+    ):
+        x = x_positions[stage_index]
+        ax.text(
+            x,
+            -0.035,
+            stage_names[stage_index],
+            ha="center",
+            va="bottom",
+            fontsize=12,
+            fontweight="bold",
+        )
+        for rank, category in enumerate(order):
+            y0, y1 = node_bounds[stage_index][category]
+            color = TOL_QUALITATIVE[rank % len(TOL_QUALITATIVE)]
+            ax.add_patch(
+                mpatches.Rectangle(
+                    (x - node_width / 2, y0),
+                    node_width,
+                    y1 - y0,
+                    facecolor=color,
+                    edgecolor="white",
+                    linewidth=0.5,
+                    zorder=2,
+                )
+            )
+            ax.text(
+                x + node_width / 2 + 0.006,
+                (y0 + y1) / 2,
+                str(category),
+                ha="left",
+                va="center",
+                fontsize=7,
+                zorder=3,
+            )
+
+    ax.set_xlim(0, 1.33)
+    ax.set_ylim(1.02, -0.06)
+    ax.axis("off")
+    ax.set_title(
+        "Isolation source → ST → K locus → O type "
+        "(both calls Typeable)",
+        fontsize=15,
+        fontweight="bold",
+        pad=18,
+    )
+    savefig(fig, filename)
+
+    edge_path = os.path.join(
+        OUTPUT_DIR, "source_ST_KL_Otype_alluvial_flows.tsv"
+    )
+    pd.DataFrame(edge_table_rows).to_csv(
+        edge_path, sep="\t", index=False
+    )
+    print(f"Saved: {edge_path}")
+
+
+def plot_source_st_kl_otype_heatmap(
+    df,
+    top_sources=4,
+    top_pairs=18,
+    top_o_types=8,
+    filename="source_ST_KL_Otype_heatmap.png",
+):
+    """Create source-faceted ST+KL by O-type heatmaps with cell counts."""
+    data = _confident_source_st_ko_data(df)
+    if data.empty:
+        print("  [skip] source heatmap -- no genomes with both K and O Typeable")
+        return
+
+    data["ST_KL_pair"] = data[COL_ST] + " | " + data[COL_K_LOCUS]
+
+    pair_counts = (
+        data.groupby([COL_ST, COL_K_LOCUS], observed=True)
+        .size()
+        .sort_values(ascending=False)
+    )
+    top_pair_tuples = pair_counts.head(top_pairs).index.tolist()
+    pair_order = [
+        f"{st} | {kl}" for st, kl in top_pair_tuples
+    ]
+
+    top_o = data[COL_O_TYPE].value_counts().head(top_o_types).index.tolist()
+    data["O_type_plot"] = data[COL_O_TYPE].where(
+        data[COL_O_TYPE].isin(top_o), "Other O types"
+    )
+    o_order = top_o + ["Other O types"]
+
+    source_order = data["isolation_source_clean"].value_counts().head(
+        top_sources
+    ).index.tolist()
+
+    # Export all confident source/ST/KL/O-type counts, not only plotted categories.
+    table = (
+        data.groupby(
+            ["isolation_source_clean", COL_ST, COL_K_LOCUS, COL_O_TYPE],
+            observed=True,
+        )
+        .size()
+        .reset_index(name="n_genomes")
+    )
+    denominators = (
+        table.groupby(
+            ["isolation_source_clean", COL_ST, COL_K_LOCUS],
+            observed=True,
+        )["n_genomes"]
+        .sum()
+        .rename("source_ST_KL_total")
+    )
+    table = table.join(
+        denominators,
+        on=["isolation_source_clean", COL_ST, COL_K_LOCUS],
+    )
+    table["pct_within_source_ST_KL"] = (
+        100 * table["n_genomes"] / table["source_ST_KL_total"]
+    ).round(2)
+    table.to_csv(
+        os.path.join(OUTPUT_DIR, "source_ST_KL_Otype_counts.tsv"),
+        sep="\t",
+        index=False,
+    )
+
+    plotted = data[
+        data["isolation_source_clean"].isin(source_order)
+        & data["ST_KL_pair"].isin(pair_order)
+    ].copy()
+
+    matrices = []
+    vmax = 1
+    for source in source_order:
+        source_data = plotted[
+            plotted["isolation_source_clean"] == source
+        ]
+        matrix = pd.crosstab(
+            source_data["ST_KL_pair"],
+            source_data["O_type_plot"],
+        ).reindex(
+            index=pair_order,
+            columns=o_order,
+            fill_value=0,
+        )
+        matrices.append(matrix)
+        if matrix.size:
+            vmax = max(vmax, int(matrix.to_numpy().max()))
+
+    fig, axes_array = plt.subplots(
+        1,
+        len(source_order),
+        figsize=(4.5 * len(source_order), max(6, 0.34 * len(pair_order))),
+        sharey=True,
+        squeeze=False,
+    )
+    axes = axes_array[0]
+    image = None
+
+    for ax, source, matrix in zip(axes, source_order, matrices):
+        image = ax.imshow(
+            matrix.to_numpy(),
+            cmap="Blues",
+            aspect="auto",
+            vmin=0,
+            vmax=vmax,
+        )
+        ax.set_title(
+            f"{source}\n(n={int((data['isolation_source_clean'] == source).sum())})",
+            fontsize=11,
+            fontweight="bold",
+        )
+        ax.set_xticks(range(len(o_order)))
+        ax.set_xticklabels(o_order, rotation=45, ha="right", fontsize=8)
+        ax.set_xlabel("O type", fontsize=10)
+
+        for row in range(len(pair_order)):
+            for col in range(len(o_order)):
+                count = int(matrix.iat[row, col])
+                if count:
+                    ax.text(
+                        col,
+                        row,
+                        str(count),
+                        ha="center",
+                        va="center",
+                        fontsize=7,
+                        color="white" if count > vmax * 0.55 else "#1a1a1a",
+                    )
+
+    axes[0].set_yticks(range(len(pair_order)))
+    axes[0].set_yticklabels(pair_order, fontsize=8)
+    axes[0].set_ylabel("Sequence type | K locus", fontsize=10)
+
+    if image is not None:
+        fig.colorbar(
+            image,
+            ax=axes.tolist(),
+            label="Number of genomes",
+            fraction=0.025,
+            pad=0.02,
+        )
+
+    fig.suptitle(
+        "ST–K locus by O type and isolation source "
+        "(both calls Typeable)",
+        fontsize=14,
+        fontweight="bold",
+    )
+    savefig(fig, filename)
+    print(
+        "Saved: "
+        f"{os.path.join(OUTPUT_DIR, 'source_ST_KL_Otype_counts.tsv')}"
+    )
+
+
+def plot_st_K_O_panels(df, st_order, top_k_cols=20, min_o=10,
+                       filename="st_K_and_O_panels.png"):
+    """Two-block annotated heatmap in the 'panel b' style: shared ST rows, a
+    K-locus block on the left and an O-locus block on the right, genome count in
+    each cell on a white->dark-blue shade. Panel outlines are bold, and each
+    row's dominant K cell and dominant O cell are outlined in black so the
+    per-ST K:O combination reads straight across. Confident (Typeable) calls."""
+    kc = df[COL_K_CONF].astype(str).str.strip()
+    oc = df[COL_O_CONF].astype(str).str.strip()
+    t = df[(kc == "Typeable") & (oc == "Typeable")].copy()
+    if t.empty:
+        print(f"  [skip] {filename} -- no Typeable genomes")
+        return
+    st_counts = t[COL_ST].value_counts()
+    st_rows = [s for s in st_counts.index if st_counts[s] >= MIN_GENOMES_PER_ST]
+
+    # Companion data table: every K locus : O locus combination with counts.
+    combo = (t.groupby([COL_K_LOCUS, COL_O_LOCUS]).size()
+               .reset_index(name="n").sort_values("n", ascending=False))
+    combo["pct_of_typeable"] = (100 * combo["n"] / len(t)).round(2)
+    combo.to_csv(os.path.join(OUTPUT_DIR, "ko_locus_combinations.tsv"), sep="\t", index=False)
+    print(f"Saved: {os.path.join(OUTPUT_DIR, 'ko_locus_combinations.tsv')} "
+          f"({len(combo)} distinct K locus/O locus combinations)")
+
+    # K columns: each ST's dominant K + the most frequent K overall (cap)
+    kcounts = t[COL_K_LOCUS].value_counts()
+    keep = set()
+    for s in st_rows:
+        cc = t.loc[t[COL_ST] == s, COL_K_LOCUS].value_counts()
+        if len(cc):
+            keep.add(cc.index[0])
+    for k in kcounts.index:
+        if len(keep) >= top_k_cols:
+            break
+        keep.add(k)
+    kcols = [k for k in kcounts.index if k in keep]
+    ocounts = t[COL_O_LOCUS].value_counts()
+    ocols = [o for o in ocounts.index if ocounts[o] >= min_o]
+    if not st_rows or not kcols or not ocols:
+        print(f"  [skip] {filename} -- nothing to plot")
+        return
+
+    ctK = pd.crosstab(t[COL_ST], t[COL_K_LOCUS]).reindex(index=st_rows, columns=kcols, fill_value=0).values
+    ctO = pd.crosstab(t[COL_ST], t[COL_O_LOCUS]).reindex(index=st_rows, columns=ocols, fill_value=0).values
+    n_r, nK, nO = len(st_rows), len(kcols), len(ocols)
+    vmax = max(ctK.max(), ctO.max(), 1)
+    cmap = LinearSegmentedColormap.from_list("panelb", ["#ffffff", "#2171b5", "#08306b"])
+
+    fig = plt.figure(figsize=(0.46 * (nK + nO) + 6, 0.36 * n_r + 2.8))
+    gs = fig.add_gridspec(1, 2, width_ratios=[nK, nO], wspace=0.04,
+                          left=0.13, right=0.90, top=0.86, bottom=0.07)
+    ax_k = fig.add_subplot(gs[0, 0])
+    ax_o = fig.add_subplot(gs[0, 1])   # not sharey: a shared axis let the O panel's
+                                       # set_yticks([]) also wipe the ST row labels
+
+    def _panel(ax, mat, col_labels, header, show_y):
+        im = ax.imshow(mat, cmap=cmap, aspect="auto", vmin=0, vmax=vmax)
+        nc = mat.shape[1]
+        for i in range(n_r):
+            jmax = int(np.argmax(mat[i])) if mat[i].max() > 0 else -1
+            for j in range(nc):
+                v = int(mat[i, j])
+                if v > 0:
+                    ax.text(j, i, str(v), ha="center", va="center", fontsize=11,
+                            fontweight="bold",
+                            color="white" if mat[i, j] > 0.5 * vmax else "#1a1a1a")
+                if j == jmax:  # bold outline on the row's dominant cell
+                    ax.add_patch(mpatches.Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False,
+                                                    edgecolor="black", linewidth=2.2, zorder=5))
+        ax.set_xticks(range(nc))
+        ax.set_xticklabels(col_labels, rotation=45, ha="left", fontsize=13, fontweight="bold")
+        ax.xaxis.set_ticks_position("top")
+        ax.set_xticks(np.arange(-0.5, nc, 1), minor=True)
+        ax.set_yticks(np.arange(-0.5, n_r, 1), minor=True)
+        ax.grid(which="minor", color="white", linewidth=1.5)
+        ax.tick_params(which="minor", length=0)
+        ax.tick_params(length=0)
+        if show_y:
+            ax.set_yticks(range(n_r))
+            ax.set_yticklabels([f"{s}  (n={int(st_counts[s])})" for s in st_rows],
+                               fontsize=13, fontweight="bold")
+        else:
+            ax.set_yticks([])
+        for sp in ax.spines.values():          # bold panel outline
+            sp.set_visible(True); sp.set_color("black"); sp.set_linewidth(2.0)
+        ax.set_title(header, fontsize=18, fontweight="bold", pad=30)
+        return im
+
+    im = _panel(ax_k, ctK, kcols, "K locus", show_y=True)
+    _panel(ax_o, ctO, ocols, "O locus", show_y=False)
+
+    cax = fig.add_axes([0.925, 0.30, 0.016, 0.4])
+    cb = fig.colorbar(im, cax=cax)
+    cb.set_label("Number of genomes", fontsize=13, fontweight="bold")
+    cb.ax.tick_params(labelsize=11)
+    savefig(fig, filename)
+
+
+def plot_ko_cooccurrence_heatmap(df, min_k=15, min_o=10,
+                                 filename="ko_cooccurrence_heatmap.png"):
+    """Heatmap of K_locus by O_type for genomes with Typeable K and O calls."""
+    kc = df[COL_K_CONF].fillna("").astype(str).str.strip()
+    oc = df[COL_O_CONF].fillna("").astype(str).str.strip()
+
+    confident = (kc == "Typeable") & (oc == "Typeable")
+    t = df.loc[confident].dropna(subset=[COL_K_LOCUS, COL_O_TYPE]).copy()
+
+    # Exclude blank typing fields so they do not appear as heatmap categories.
+    t[COL_K_LOCUS] = t[COL_K_LOCUS].astype(str).str.strip()
+    t[COL_O_TYPE] = t[COL_O_TYPE].astype(str).str.strip()
+    t = t[
+        (t[COL_K_LOCUS] != "")
+        & (t[COL_O_TYPE] != "")
+    ]
+
+    if t.empty:
+        print(f"  [skip] {filename} -- no confident K/O genomes")
+        return
+
+    mat = pd.crosstab(t[COL_K_LOCUS], t[COL_O_TYPE])
+
+    k_keep = mat.sum(axis=1).sort_values(ascending=False)
+    o_keep = mat.sum(axis=0).sort_values(ascending=False)
+    k_keep = k_keep[k_keep >= min_k].index.tolist()
+    o_keep = o_keep[o_keep >= min_o].index.tolist()
+
+    if not k_keep or not o_keep:
+        print(f"  [skip] {filename} -- nothing to plot")
+        return
+
+    # Rows are O types and columns are K loci.
+    values = mat.loc[k_keep, o_keep].T.values
+    n_o, n_k = values.shape
+    vmax = max(values.max(), 1)
+
+    cmap = LinearSegmentedColormap.from_list(
+        "ko_blues",
+        ["#ffffff", "#9ecae1", "#2171b5", "#08306b"],
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(2.0 + 0.52 * n_k, 2.0 + 0.60 * n_o)
+    )
+    image = ax.imshow(values, cmap=cmap, aspect="auto", vmin=0, vmax=vmax)
+
+    ax.set_xticks(range(n_k))
+    ax.set_xticklabels(k_keep, rotation=45, ha="left", fontsize=13)
+    ax.xaxis.set_ticks_position("top")
+    ax.xaxis.set_label_position("top")
+
+    ax.set_yticks(range(n_o))
+    ax.set_yticklabels(o_keep, fontsize=14)
+
+    ax.set_xlabel("K locus", fontsize=18, fontweight="bold", labelpad=12)
+    ax.set_ylabel("O type", fontsize=18, fontweight="bold", labelpad=8)
+
+    for row in range(n_o):
+        for col in range(n_k):
+            count = int(values[row, col])
+            if count > 0:
+                ax.text(
+                    col,
+                    row,
+                    str(count),
+                    ha="center",
+                    va="center",
+                    fontsize=11,
+                    fontweight="bold",
+                    color="white" if count > 0.55 * vmax else "#1a1a1a",
+                )
+
+    # Outline the most frequent O type for each K locus.
+    for col in range(n_k):
+        row = int(np.argmax(values[:, col]))
+        if values[row, col] > 0:
+            ax.add_patch(
+                mpatches.Rectangle(
+                    (col - 0.5, row - 0.5),
+                    1,
+                    1,
+                    fill=False,
+                    edgecolor="black",
+                    linewidth=2.2,
+                    zorder=5,
+                )
+            )
+
+    ax.set_xticks(np.arange(-0.5, n_k, 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, n_o, 1), minor=True)
+    ax.grid(which="minor", color="white", linewidth=2)
+    ax.tick_params(which="minor", length=0)
+    ax.tick_params(length=0)
+
+    for spine in ax.spines.values():
+        spine.set_linewidth(1.5)
+
+    colorbar = fig.colorbar(image, ax=ax, fraction=0.014, pad=0.01)
+    colorbar.set_label("Number of genomes", fontsize=15, fontweight="bold")
+    colorbar.ax.tick_params(labelsize=12)
+
+    savefig(fig, filename)
+
+
+def plot_ko_combo_ST_bars(df, n_combos=12, label_min_pct=7, max_colored=13,
+                          filename="ko_combo_ST_bars.png"):
+    """Plot K_locus:O_type combinations by ST and save K/O summary tables.
+
+    Confident calls require both K_locus_confidence and O_locus_confidence
+    to equal "Typeable". Confidence-category summaries include all genomes.
+    """
+    kc = df[COL_K_CONF].fillna("").astype(str).str.strip()
+    oc = df[COL_O_CONF].fillna("").astype(str).str.strip()
+    confident_mask = (kc == "Typeable") & (oc == "Typeable")
+    total_genomes = len(df)
+
+    # Export all genomes, including calls excluded from confident summaries.
+    genome_calls = df.copy()
+    genome_calls["call_status"] = np.where(
+        confident_mask, "Confident", "Other/Low confidence"
+    )
+    genome_calls["combo"] = ""
+    genome_calls.loc[confident_mask, "combo"] = (
+        genome_calls.loc[confident_mask, COL_K_LOCUS].fillna("").astype(str).str.strip()
+        + ":"
+        + genome_calls.loc[confident_mask, COL_O_TYPE].fillna("").astype(str).str.strip()
+    )
+
+    supplement_cols = [
+        "assembly",
+        COL_ST,
+        "country",
+         "region",
+        "isolation_source_clean",
+        COL_K_LOCUS,
+        COL_K_TYPE,
+        COL_O_LOCUS,
+        COL_O_TYPE,
+        COL_K_CONF,
+        COL_O_CONF,
+        "call_status",
+        "combo",
+    ]
+    genome_calls[supplement_cols].to_csv(
+        os.path.join(OUTPUT_DIR, "ko_genome_level_supplement.tsv"),
+        sep="\t",
+        index=False,
+    )
+    print(
+        "Saved: "
+        f"{os.path.join(OUTPUT_DIR, 'ko_genome_level_supplement.tsv')}"
+    )
+
+    # Report every confidence label found, including low-confidence and missing calls.
+    confidence_rows = []
+    for field, values in ((COL_K_CONF, kc), (COL_O_CONF, oc)):
+        labels = values.replace(
+            {"": "Untypeable/Not reported", "-": "Untypeable/Not reported",
+             "nan": "Untypeable/Not reported"}
+        )
+        counts = labels.value_counts(dropna=False)
+        for label, count in counts.items():
+            confidence_rows.append({
+                "field": field,
+                "confidence": label,
+                "n": int(count),
+                "pct_of_all_genomes": (
+                    round(100 * count / total_genomes, 2)
+                    if total_genomes else 0.0
+                ),
+            })
+
+    confidence_summary = pd.DataFrame(confidence_rows)
+    confidence_summary.to_csv(
+        os.path.join(OUTPUT_DIR, "ko_confidence_summary.tsv"),
+        sep="\t",
+        index=False,
+    )
+    print(
+        "Saved: "
+        f"{os.path.join(OUTPUT_DIR, 'ko_confidence_summary.tsv')}"
+    )
+
+    # Summarize each locus/type among genomes where both K and O calls are Typeable.
+    summary_rows = []
+    summary_specs = [
+        (COL_K_LOCUS, "K locus"),
+        (COL_K_TYPE, "K type"),
+        (COL_O_LOCUS, "O locus"),
+        (COL_O_TYPE, "O type"),
+    ]
+    n_pair_confident = int(confident_mask.sum())
+
+    for value_col, label in summary_specs:
+        values = (
+            df.loc[confident_mask, value_col]
+            .astype("string")
+            .str.strip()
+            .fillna("Missing despite Typeable confidence")
+        )
+        values = values.replace(
+            {"": "Missing despite Typeable confidence",
+             "-": "Missing despite Typeable confidence"}
+        )
+
+        counts = values.value_counts(dropna=False)
+        for value, count in counts.items():
+            summary_rows.append({
+                "field": label,
+                "value": value,
+                "n": int(count),
+                "n_both_K_and_O_Typeable": n_pair_confident,
+                "pct_of_both_Typeable_genomes": (
+                    round(100 * count / n_pair_confident, 2)
+                    if n_pair_confident else 0.0
+                ),
+                "total_genomes": total_genomes,
+                "pct_of_all_genomes": (
+                    round(100 * count / total_genomes, 2)
+                    if total_genomes else 0.0
+                ),
+            })
+
+    pd.DataFrame(summary_rows).to_csv(
+        os.path.join(OUTPUT_DIR, "ko_locus_type_counts.tsv"),
+        sep="\t",
+        index=False,
+    )
+    print(
+        "Saved: "
+        f"{os.path.join(OUTPUT_DIR, 'ko_locus_type_counts.tsv')}"
+    )
+
+    # Combinations and their percentages use only genomes with both calls Typeable
+    # and non-missing K_locus and O_type values.
+    t = df.loc[confident_mask].copy()
+    if t.empty:
+        print(f"  [skip] {filename} -- no genomes with both K and O Typeable")
+        return
+
+    for col in (COL_K_LOCUS, COL_O_TYPE):
+        t[col] = t[col].astype("string").str.strip()
+
+    valid_combo = (
+        t[COL_K_LOCUS].notna()
+        & t[COL_O_TYPE].notna()
+        & t[COL_K_LOCUS].ne("")
+        & t[COL_O_TYPE].ne("")
+        & t[COL_K_LOCUS].ne("-")
+        & t[COL_O_TYPE].ne("-")
+    )
+    t = t.loc[valid_combo].copy()
+    if t.empty:
+        print(f"  [skip] {filename} -- no complete K_locus:O_type combinations")
+        return
+
+    t[COL_ST] = (
+        t[COL_ST]
+        .fillna("Unknown ST")
+        .astype(str)
+        .str.strip()
+        .replace("", "Unknown ST")
+    )
+    t["combo"] = t[COL_K_LOCUS].astype(str) + ":" + t[COL_O_TYPE].astype(str)
+
+    # Combination-by-ST table. Cohort prevalence uses the both-Typeable denominator.
+    by_st = (
+        t.groupby(["combo", COL_K_LOCUS, COL_O_TYPE, COL_ST])
+        .size()
+        .reset_index(name="n")
+    )
+    combo_totals = t.groupby("combo").size().rename("combo_total")
+    by_st = by_st.join(combo_totals, on="combo")
+    by_st["pct_of_combo"] = (
+        100 * by_st["n"] / by_st["combo_total"]
+    ).round(2)
+    by_st["n_both_K_and_O_Typeable"] = n_pair_confident
+    by_st["pct_of_both_Typeable_genomes"] = (
+        100 * by_st["combo_total"] / n_pair_confident
+    ).round(2)
+    by_st = by_st.sort_values(
+        ["combo_total", "combo", "n"],
+        ascending=[False, True, False],
+    )
+    by_st.to_csv(
+        os.path.join(OUTPUT_DIR, "ko_locus_combinations_by_ST.tsv"),
+        sep="\t",
+        index=False,
+    )
+    print(
+        "Saved: "
+        f"{os.path.join(OUTPUT_DIR, 'ko_locus_combinations_by_ST.tsv')} "
+        f"({by_st['combo'].nunique()} combinations x ST breakdown)"
+    )
+
+    top = t["combo"].value_counts().head(n_combos)
+    combos = top.index.tolist()
+    if not combos:
+        print(f"  [skip] {filename} -- nothing to plot")
+        return
+
+    sub = t[t["combo"].isin(combos)]
+
+    # Include each combination's dominant ST, then the most frequent STs overall.
+    dominant = {
+        combo: t.loc[t["combo"] == combo, COL_ST].value_counts().index[0]
+        for combo in combos
+    }
+    freq = sub[COL_ST].value_counts()
+    forced = list(dict.fromkeys(dominant.values()))
+    colour_sts = list(dict.fromkeys(forced + freq.index.tolist()))[:max_colored]
+    colour_sts = [st for st in freq.index if st in colour_sts]
+
+    palette = [
+        TOL_BLUE, TOL_ROSE, TOL_GREEN, TOL_SAND, TOL_CYAN, TOL_PURPLE,
+        "#EE8866", TOL_TEAL, "#AA4499", TOL_WINE, "#BBCC33", "#117733",
+        TOL_OLIVE,
+    ]
+    other_color = "#C8C8C8"
+    st_color = {
+        st: palette[i % len(palette)]
+        for i, st in enumerate(colour_sts)
+    }
+
+    def _text_color(hex_color):
+        hex_color = hex_color.lstrip("#")
+        red, green, blue = (
+            int(hex_color[i:i + 2], 16) for i in (0, 2, 4)
+        )
+        brightness = 0.299 * red + 0.587 * green + 0.114 * blue
+        return "white" if brightness < 150 else "#1a1a1a"
+
+    fig, ax = plt.subplots(figsize=(13, 0.70 * len(combos) + 0.5))
+    ypos = np.arange(len(combos))[::-1]
+
+    for combo, y in zip(combos, ypos):
+        combo_rows = t[t["combo"] == combo]
+        n = len(combo_rows)
+        st_counts = combo_rows[COL_ST].value_counts()
+        left = 0.0
+
+        for st, count in st_counts.items():
+            if st not in st_color:
+                continue
+
+            width = 100 * count / n
+            ax.barh(
+                y, width, left=left, height=0.72,
+                color=st_color[st], edgecolor="white", linewidth=1.2,
+            )
+            if width >= label_min_pct:
+                ax.text(
+                    left + width / 2, y, str(int(count)),
+                    ha="center", va="center", fontsize=11, fontweight="bold",
+                    color=_text_color(st_color[st]),
+                )
+            left += width
+
+        other_count = int(
+            sum(count for st, count in st_counts.items() if st not in st_color)
+        )
+        if other_count > 0:
+            width = 100 * other_count / n
+            ax.barh(
+                y, width, left=left, height=0.72,
+                color=other_color, edgecolor="white", linewidth=1.2,
+            )
+            if width >= label_min_pct:
+                ax.text(
+                    left + width / 2, y, str(other_count),
+                    ha="center", va="center", fontsize=11, fontweight="bold",
+                    color="#1a1a1a",
+                )
+
+        ax.text(
+            101.5, y, f"n={n}",
+            ha="left", va="center", fontsize=11, fontweight="bold",
+        )
+
+    ax.set_yticks(ypos)
+    ax.set_yticklabels(combos, fontsize=13, fontweight="bold")
+    ax.set_ylabel(
+        "Top K locus : O type combinations",
+        fontsize=15, fontweight="bold", labelpad=12,
+    )
+    ax.set_xlim(0, 108)
+    ax.set_xticks([0, 25, 50, 75, 100])
+    ax.set_xticklabels(["0", "25", "50", "75", "100"], fontsize=11)
+    ax.set_xlabel(
+        "Percentage of genomes within combination (%)",
+        fontsize=14, fontweight="bold",
+    )
+
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["left"].set_linewidth(1.3)
+    ax.spines["bottom"].set_linewidth(1.3)
+    ax.tick_params(length=0, axis="y")
+
+    handles = [
+        mpatches.Patch(facecolor=st_color[st], edgecolor="white", label=st)
+        for st in colour_sts
+    ]
+    handles.append(
+        mpatches.Patch(
+            facecolor=other_color, edgecolor="white", label="Other STs"
+        )
+    )
+    legend = ax.legend(
+        handles=handles,
+        title="Sequence type",
+        bbox_to_anchor=(1.015, 1.0),
+        loc="upper left",
+        fontsize=15,
+        frameon=False,
+        handlelength=1.6,
+        handleheight=1.6,
+        labelspacing=0.6,
+    )
+    legend.get_title().set_fontweight("bold")
+    legend.get_title().set_fontsize(17)
+
+    savefig(fig, filename)
+
+def plot_faceted_st_kl_o_heatmap(
+    df,
+    facet_by="region",
+    top_pairs=20,
+    top_o_types=5,
+    max_facets=5,
+    min_facet_n=15,
+    confidence_values=("Typeable",),
+    include_unknown_facet=False,
+    filename=None,
+):
+    """Plot compact ST-KL by O-type heatmaps, faceted by source or region."""
+    allowed_facets = {"region", "isolation_source_clean"}
+    if facet_by not in allowed_facets:
+        raise ValueError(
+            f"facet_by must be one of {sorted(allowed_facets)}; "
+            f"got {facet_by!r}"
+        )
+
+    required = [
+        facet_by,
+        COL_ST,
+        COL_K_LOCUS,
+        COL_O_TYPE,
+        COL_K_CONF,
+        COL_O_CONF,
+    ]
+    missing = [col for col in required if col not in df.columns]
+    if missing:
+        raise ValueError(
+            f"Cannot create faceted heatmap; missing columns: {missing}"
+        )
+
+    accepted = {str(value).strip().lower() for value in confidence_values}
+    k_conf = df[COL_K_CONF].fillna("").astype(str).str.strip().str.lower()
+    o_conf = df[COL_O_CONF].fillna("").astype(str).str.strip().str.lower()
+    confident = k_conf.isin(accepted) & o_conf.isin(accepted)
+    data = df.loc[confident, required].copy()
+
+    if data.empty:
+        print("  [skip] faceted heatmap -- no genomes pass the confidence filter")
+        return
+
+    for col in [facet_by, COL_ST, COL_K_LOCUS, COL_O_TYPE]:
+        data[col] = data[col].fillna("").astype(str).str.strip()
+
+    valid_calls = (
+        data[facet_by].ne("")
+        & data[COL_ST].ne("")
+        & data[COL_K_LOCUS].ne("")
+        & data[COL_O_TYPE].ne("")
+        & data[COL_ST].ne("-")
+        & data[COL_K_LOCUS].ne("-")
+        & data[COL_O_TYPE].ne("-")
+    )
+    data = data.loc[valid_calls].copy()
+
+    unknown_labels = {
+        "", "-", "nan", "none", "unknown",
+        "unknown/not reported", "unknown/not specified",
+        "other/unknown",
+    }
+    if not include_unknown_facet:
+        data = data[
+            ~data[facet_by].str.lower().isin(unknown_labels)
+        ].copy()
+
+    if data.empty:
+        print("  [skip] faceted heatmap -- no usable rows after filtering")
+        return
+
+    facet_counts = data[facet_by].value_counts()
+    facet_order = facet_counts[
+        facet_counts >= min_facet_n
+    ].index.tolist()
+    if max_facets is not None:
+        facet_order = facet_order[:max_facets]
+
+    if not facet_order:
+        print(
+            f"  [skip] faceted heatmap -- no {facet_by} categories have "
+            f"at least {min_facet_n} usable genomes"
+        )
+        return
+
+    data = data[data[facet_by].isin(facet_order)].copy()
+
+    pair_counts = (
+        data.groupby([COL_ST, COL_K_LOCUS], observed=True)
+        .size()
+        .sort_values(ascending=False)
+    )
+    top_pair_tuples = pair_counts.head(top_pairs).index.tolist()
+    if not top_pair_tuples:
+        print("  [skip] faceted heatmap -- no ST-KL pairs to plot")
+        return
+
+    top_o_types_list = (
+        data[COL_O_TYPE].value_counts().head(top_o_types).index.tolist()
+    )
+    if not top_o_types_list:
+        print("  [skip] faceted heatmap -- no O types to plot")
+        return
+
+    pair_labels = {
+        (st, kl): f"{st} : {kl}" for st, kl in top_pair_tuples
+    }
+    row_order = [pair_labels[pair] for pair in top_pair_tuples]
+
+    data["ST_KL_pair"] = [
+        pair_labels.get((st, kl), "")
+        for st, kl in zip(data[COL_ST], data[COL_K_LOCUS])
+    ]
+
+    # Display only the selected pairs and O types; do not add "Other" categories.
+    plotted = data[
+        data["ST_KL_pair"].ne("")
+        & data[COL_O_TYPE].isin(top_o_types_list)
+    ].copy()
+
+    if plotted.empty:
+        print(
+            "  [skip] faceted heatmap -- no genomes match the selected "
+            "ST-KL pairs and O types"
+        )
+        return
+
+    matrices = []
+    vmax = 1
+    for facet in facet_order:
+        subset = plotted[plotted[facet_by] == facet]
+        matrix = pd.crosstab(
+            subset["ST_KL_pair"],
+            subset[COL_O_TYPE],
+        ).reindex(
+            index=row_order,
+            columns=top_o_types_list,
+            fill_value=0,
+        )
+        matrices.append(matrix)
+        if matrix.size:
+            vmax = max(vmax, int(matrix.to_numpy().max()))
+
+    n_facets = len(facet_order)
+    fig_width = 3.1 * n_facets + 1.0
+    fig_height = 8.2
+
+    # Create the figure before its GridSpec; the final narrow column is reserved
+    # exclusively for the colorbar, outside all heatmap panels.
+    fig = plt.figure(figsize=(fig_width, fig_height))
+    grid = fig.add_gridspec(
+        1,
+        n_facets + 2,
+        width_ratios=[1] * n_facets + [0.10, 0.06],
+        left=0.14,
+        right=0.985,
+        bottom=0.16,
+        top=0.91,
+        wspace=0.01,
+    )
+
+    blue_white = LinearSegmentedColormap.from_list(
+        "white_to_blue",
+        ["#ffffff", "#deebf7", "#9ecae1", "#4292c6", "#08519c"],
+    )
+
+    axes = []
+    image = None
+
+    for index, (facet, matrix) in enumerate(zip(facet_order, matrices)):
+        ax = fig.add_subplot(grid[0, index])
+        axes.append(ax)
+
+        image = ax.imshow(
+            matrix.to_numpy(),
+            cmap=blue_white,
+            aspect="auto",
+            vmin=0,
+            vmax=vmax,
+            interpolation="nearest",
+        )
+
+        n_facet = int((data[facet_by] == facet).sum())
+        ax.set_title(
+            f"{facet}\n(n={n_facet})",
+            fontsize=10,
+            fontweight="bold",
+            pad=4,
+        )
+
+        ax.set_xticks(range(len(top_o_types_list)))
+        ax.set_xticklabels(
+            top_o_types_list,
+            rotation=45,
+            ha="right",
+            fontsize=8,
+            fontweight="bold",
+        )
+        ax.set_xlabel(
+            "O type",
+            fontsize=9,
+            fontweight="bold",
+            labelpad=3,
+        )
+
+        ax.set_yticks(range(len(row_order)))
+        if index == 0:
+            ax.set_yticklabels(
+                row_order,
+                fontsize=8,
+                fontweight="bold",
+            )
+            ax.set_ylabel(
+                "Sequence type : K locus",
+                fontsize=9,
+                fontweight="bold",
+                labelpad=4,
+            )
+            ax.tick_params(axis="y", length=0, pad=2)
+        else:
+            ax.set_yticklabels([])
+            ax.tick_params(axis="y", left=False, length=0)
+
+        for row in range(len(row_order)):
+            for col in range(len(top_o_types_list)):
+                count = int(matrix.iat[row, col])
+                if count:
+                    ax.text(
+                        col,
+                        row,
+                        str(count),
+                        ha="center",
+                        va="center",
+                        fontsize=8,
+                        fontweight="bold",
+                        color="white" if count > vmax * 0.55 else "#1a1a1a",
+                    )
+
+        ax.set_xticks(
+            np.arange(-0.5, len(top_o_types_list), 1),
+            minor=True,
+        )
+        ax.set_yticks(
+            np.arange(-0.5, len(row_order), 1),
+            minor=True,
+        )
+        ax.grid(which="minor", color="white", linewidth=0.5)
+        ax.tick_params(which="minor", bottom=False, left=False)
+        # Bold outline around this region's heatmap panel
+        for spine in ax.spines.values():
+            spine.set_visible(True)
+            spine.set_color("#222222")
+            spine.set_linewidth(2.0)
+
+    colorbar_ax = fig.add_subplot(grid[0, n_facets + 1])
+    colorbar = fig.colorbar(image, cax=colorbar_ax)
+    colorbar.set_label(
+        "Number of genomes",
+        fontsize=9,
+        fontweight="bold",
+        labelpad=5,
+    )
+    colorbar.ax.tick_params(labelsize=8)
+
+    if filename is None:
+        filename = f"ST_KL_Otype_by_{facet_by}.png"
+
+    output_path = os.path.join(OUTPUT_DIR, filename)
+    pdf_path = os.path.splitext(output_path)[0] + ".pdf"
+    fig.savefig(output_path, dpi=DPI, bbox_inches="tight")
+    fig.savefig(pdf_path, dpi=DPI, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"Saved: {output_path}")
+    print(f"Saved: {pdf_path}")
+    
+## Creating the composite panel figures
+def plot_ko_composite(filename="ko_composite.png"):
+    panels = [
+        ("a)", "ko_cooccurrence_heatmap.png"),
+        ("b)", "ko_combo_ST_bars.png"),
+    ]
+
+    fig, axes = plt.subplots(2, 1, figsize=(16, 14))
+
+    for (label, image_name), ax in zip(panels, axes):
+        image_path = os.path.join(OUTPUT_DIR, image_name)
+        image = plt.imread(image_path)
+        ax.imshow(image)
+        ax.set_axis_off()
+        ax.text(
+            -0.015, 1.0, label,
+            transform=ax.transAxes,
+            ha="right", va="top",
+            fontsize=20, fontweight="bold",
+            clip_on=False,
+        )
+
+    fig.subplots_adjust(left=0.06, right=0.99, top=0.985, bottom=0.015, hspace=0.10)
+    savefig(fig, filename)
+
+
+def plot_africa_kl_o_pie_map(
+    df,
+    world_path,
+    country_threshold=20,
+    top_combinations=8,
+    top_table_combinations=20,
+    confidence_values=("Typeable",),
+    country_name_map=None,
+    custom_offsets=None,
+    custom_label_offsets=None,
+    filename="africa_hybrid_pie_map",
+):
+    """Map eligible genome counts and K-locus/O-type combinations in Africa.
+
+    All African countries are shaded by eligible genome count. Countries
+    meeting country_threshold receive a pie of the top combinations; all
+    remaining combinations are grouped into a grey "Other" slice. Countries
+    below the threshold remain shaded but do not receive pies.
+    """
+    required = [
+        "country",
+        COL_ST,
+        COL_K_LOCUS,
+        COL_O_TYPE,
+        COL_K_CONF,
+        COL_O_CONF,
+    ]
+    missing = [col for col in required if col not in df.columns]
+    if missing:
+        raise ValueError(
+            f"Cannot create the African K/O map; missing columns: {missing}. "
+            "Pass the dataframe returned by prepare()."
+        )
+
+    if not os.path.exists(world_path):
+        raise FileNotFoundError(
+            f"Natural Earth shapefile not found: {world_path}"
+        )
+
+    country_name_map = country_name_map or {}
+
+    # Pie positions are longitude/latitude pairs. Leader lines connect moved
+    # pies to the corresponding country location.
+    if custom_offsets is None:
+        custom_offsets = {
+            "Tunisia": (13.5, 37.5),
+            "Senegal": (-16.0, 17.0),
+            "Ghana": (-4.5, 7.5),
+            "Nigeria": (10.5, 11.5),
+            "Cameroon": (16.5, 0.0),
+            "Ethiopia": (44.0, 13.0),
+            "Uganda": (33.0, 2.5),
+            "Kenya": (47.0, -5.0),
+            "Tanzania": (37.5, -9.5),
+            "Malawi": (32.0, -16.5),
+            "Botswana": (21.5, -23.5),
+            "South Africa": (25.0, -33.0),
+            "Madagascar": (50.0, -20.0),
+        }
+
+    # Label offsets are in points from the pie. Adjust these if labels still
+    # overlap after viewing the regenerated figure.
+    if custom_label_offsets is None:
+        custom_label_offsets = {
+            "Kenya": (30, 14),
+            "Uganda": (-28, 14),
+            "Tanzania": (20, -24),
+            "Malawi": (-24, -18),
+            "Botswana": (-20, 15),
+            "South Africa": (0, -38),
+            "Madagascar": (18, -12),
+            "Ethiopia": (25, -12),
+            "Nigeria": (-20, -14),
+            "Cameroon": (18, -14),
+            "Ghana": (-18, -14),
+            "Senegal": (-10, -14),
+            "Tunisia": (12, -12),
+        }
+
+    accepted = {
+        str(value).strip().lower() for value in confidence_values
+    }
+    k_conf = df[COL_K_CONF].fillna("").astype(str).str.strip().str.lower()
+    o_conf = df[COL_O_CONF].fillna("").astype(str).str.strip().str.lower()
+    confident = k_conf.isin(accepted) & o_conf.isin(accepted)
+
+    data = df.loc[confident, required].copy()
+    if data.empty:
+        print("  [skip] African pie map -- no genomes pass the confidence filter")
+        return
+
+    for col in ["country", COL_ST, COL_K_LOCUS, COL_O_TYPE]:
+        data[col] = data[col].fillna("").astype(str).str.strip()
+
+    valid_calls = (
+        data["country"].ne("")
+        & data[COL_ST].ne("")
+        & data[COL_K_LOCUS].ne("")
+        & data[COL_O_TYPE].ne("")
+        & data[COL_ST].ne("-")
+        & data[COL_K_LOCUS].ne("-")
+        & data[COL_O_TYPE].ne("-")
+    )
+    data = data.loc[valid_calls].copy()
+    if data.empty:
+        print("  [skip] African pie map -- no complete country/ST/KL/O calls")
+        return
+
+    world = gpd.read_file(world_path)
+    required_shape_columns = {"NAME", "CONTINENT", "geometry"}
+    missing_shape_columns = required_shape_columns.difference(world.columns)
+    if missing_shape_columns:
+        raise ValueError(
+            "World shapefile is missing required columns: "
+            f"{sorted(missing_shape_columns)}. "
+            f"Available columns: {list(world.columns)}"
+        )
+    if world.crs is None:
+        raise ValueError(
+            "The world shapefile has no coordinate reference system (CRS)."
+        )
+
+    world = world.to_crs("EPSG:4326")
+    africa = world.loc[world["CONTINENT"] == "Africa"].copy()
+    if africa.empty:
+        raise ValueError(
+            "No African countries found in the shapefile's CONTINENT column."
+        )
+
+    data["map_country"] = data["country"].replace(country_name_map)
+    africa_names = set(africa["NAME"].dropna())
+    unmatched = sorted(set(data["map_country"]) - africa_names)
+    if unmatched:
+        print(
+            "Warning: metadata country names not matched to the shapefile "
+            "will be omitted: "
+            + ", ".join(unmatched[:12])
+            + (" ..." if len(unmatched) > 12 else "")
+        )
+
+    data = data[data["map_country"].isin(africa_names)].copy()
+    if data.empty:
+        raise ValueError(
+            "No metadata country names matched African shapefile names. "
+            "Use country_name_map to reconcile the country names."
+        )
+
+    # Counts and pies use the same cohort: complete K/O calls passing confidence.
+    country_counts = data["map_country"].value_counts()
+    africa["genome_count"] = (
+        africa["NAME"].map(country_counts).fillna(0).astype(int)
+    )
+
+    data["ST_KL_O"] = (
+        data[COL_ST]
+        + " : "
+        + data[COL_K_LOCUS]
+        + " : "
+        + data[COL_O_TYPE]
+    )
+
+    top_combos = (
+        data["ST_KL_O"]
+        .value_counts()
+        .head(top_combinations)
+        .index.tolist()
+    )
+    if not top_combos:
+        print("  [skip] African pie map -- no ST:KL:O combinations to plot")
+        return
+
+    data["Combo_grp"] = data["ST_KL_O"].where(
+        data["ST_KL_O"].isin(top_combos),
+        "Other",
+    )
+    combo_order = top_combos.copy()
+    if data["Combo_grp"].eq("Other").any():
+        combo_order.append("Other")
+
+    palette = {
+        combo: TOL_QUALITATIVE[index % len(TOL_QUALITATIVE)]
+        for index, combo in enumerate(top_combos)
+    }
+    if "Other" in combo_order:
+        palette["Other"] = "#BDBDBD"
+
+    # Export top combinations by country for detailed reporting.
+    table_combos = (
+        data["ST_KL_O"]
+        .value_counts()
+        .head(top_table_combinations)
+        .index
+    )
+    by_country = (
+        data[data["ST_KL_O"].isin(table_combos)]
+        .groupby(["map_country", "ST_KL_O"], observed=True)
+        .size()
+        .reset_index(name="n_genomes")
+    )
+    country_totals = (
+        data.groupby("map_country", observed=True)
+        .size()
+        .rename("eligible_genomes_in_country")
+    )
+    by_country = by_country.join(country_totals, on="map_country")
+    by_country["pct_of_country"] = (
+        100 * by_country["n_genomes"]
+        / by_country["eligible_genomes_in_country"]
+    ).round(2)
+    by_country = by_country.sort_values(
+        ["map_country", "n_genomes"],
+        ascending=[True, False],
+    )
+    table_path = os.path.join(
+        OUTPUT_DIR,
+        "africa_top20_combinations_by_country.tsv",
+    )
+    by_country.to_csv(table_path, sep="\t", index=False)
+
+    fig, ax = plt.subplots(figsize=(13, 10.5))
+
+    norm = mcolors.SymLogNorm(
+        linthresh=5,
+        linscale=0.6,
+        vmin=0,
+        vmax=max(int(country_counts.max()), 20),
+    )
+
+    # Every country is shaded by genome count; low-count countries get no pie.
+    africa.plot(
+        ax=ax,
+        column="genome_count",
+        cmap="Blues",
+        norm=norm,
+        edgecolor="#58666e",
+        linewidth=0.65,
+        legend=True,
+        legend_kwds={
+            "label": "Eligible genome count per country",
+            "shrink": 0.58,
+            "pad": 0.025,
+        },
+        zorder=1,
+    )
+
+    country_points = (
+        africa.set_index("NAME")["geometry"].representative_point()
+    )
+    country_anchors = {
+        country: (point.x, point.y)
+        for country, point in country_points.items()
+    }
+    max_pie_n = int(country_counts.max())
+
+    def draw_country_pie(country):
+        anchor = country_anchors.get(country)
+        if anchor is None:
+            return
+
+        lon, lat = custom_offsets.get(country, anchor)
+        subset = data[data["map_country"] == country]
+        counts = (
+            subset["Combo_grp"]
+            .value_counts()
+            .reindex(combo_order, fill_value=0)
+        )
+        counts = counts[counts > 0]
+        if counts.empty:
+            return
+
+        if (lon, lat) != anchor:
+            ax.plot(
+                [anchor[0], lon],
+                [anchor[1], lat],
+                color="#263238",
+                linewidth=0.8,
+                zorder=5,
+            )
+            ax.scatter(
+                [anchor[0]],
+                [anchor[1]],
+                color="#263238",
+                s=10,
+                zorder=6,
+            )
+
+        size_inches = 0.42 + 0.42 * np.sqrt(len(subset) / max_pie_n)
+        pie_ax = inset_axes(
+            ax,
+            width=size_inches,
+            height=size_inches,
+            loc="center",
+            bbox_to_anchor=(lon, lat),
+            bbox_transform=ax.transData,
+            borderpad=0,
+        )
+        pie_ax.pie(
+            counts.values,
+            colors=[palette[category] for category in counts.index],
+            startangle=90,
+            counterclock=False,
+            wedgeprops={"edgecolor": "white", "linewidth": 0.65},
+        )
+        pie_ax.set_aspect("equal")
+        pie_ax.set_axis_off()
+
+        default_offset = (0, -size_inches * 36 - 2)
+        dx, dy = custom_label_offsets.get(country, default_offset)
+        horizontal_alignment = (
+            "left" if dx > 0 else "right" if dx < 0 else "center"
+        )
+        vertical_alignment = "bottom" if dy > 0 else "top"
+
+        ax.annotate(
+            f"{country} (n={len(subset)})",
+            xy=(lon, lat),
+            xytext=(dx, dy),
+            textcoords="offset points",
+            ha=horizontal_alignment,
+            va=vertical_alignment,
+            fontsize=6.5,
+            fontweight="bold",
+            bbox={
+                "boxstyle": "round,pad=0.16",
+                "facecolor": "white",
+                "edgecolor": "#68777d",
+                "linewidth": 0.6,
+                "alpha": 0.94,
+            },
+            arrowprops={
+                "arrowstyle": "-",
+                "color": "#455a64",
+                "linewidth": 0.55,
+                "shrinkA": 2,
+                "shrinkB": 2,
+            },
+            zorder=10,
+        )
+
+    high_count_countries = country_counts[
+        country_counts >= country_threshold
+    ].index.tolist()
+    for country in high_count_countries:
+        draw_country_pie(country)
+
+    legend_handles = [
+        mpatches.Patch(
+            facecolor=palette[combo],
+            edgecolor="black",
+            linewidth=0.4,
+            label=combo,
+        )
+        for combo in combo_order
+    ]
+    ax.legend(
+        handles=legend_handles,
+        title="Top ST : K locus : O type combinations",
+        loc="lower left",
+        fontsize=7.2,
+        title_fontsize=8.5,
+        frameon=True,
+        framealpha=0.95,
+        borderpad=0.5,
+        labelspacing=0.35,
+    )
+
+    ax.set_xlim(-22, 56)
+    ax.set_ylim(-37, 39)
+    ax.set_axis_off()
+
+    output_base = os.path.join(OUTPUT_DIR, filename)
+    if output_base.lower().endswith((".png", ".pdf")):
+        output_base = os.path.splitext(output_base)[0]
+
+    pdf_path = output_base + ".pdf"
+    png_path = output_base + ".png"
+
+    fig.savefig(pdf_path, bbox_inches="tight", dpi=300)
+    fig.savefig(png_path, bbox_inches="tight", dpi=300)
+    plt.close(fig)
+
+    print(f"Saved: {pdf_path}")
+    print(f"Saved: {png_path}")
+    print(f"Saved: {table_path}")
+
+# ============================================================================
 # MAIN
 # ============================================================================
+# ============================================================================
+# AMR-GENE PREVALENCE HEATMAP BY CLONAL GROUP
+# ----------------------------------------------------------------------------
+# Rows    = acquired AMR genes, grouped (and divided by thin lines) by drug class
+# Columns = clonal groups: MDR clones | other STs | hypervirulent clones
+# Colour  = % of genomes in that clonal group carrying the gene
+# Genes come from Kleborate's per-class "*_acquired" columns, so the drug
+# class of a gene is the class of the column it was reported in.
+# ============================================================================
+AMR_GENE_CLASS_COLUMNS = {
+    # Kleborate column      -> drug class label
+    "AGly_acquired":          "Aminoglycoside",
+    "Bla_Carb_acquired":      "Carbapenem",
+    "Tmt_acquired":           "Diaminopyrimidine",
+    "Flq_acquired":           "Fluoroquinolone",
+    "MLS_acquired":           "Macrolide",
+    "Bla_acquired":           "Penicillin beta-lactam",
+    "Bla_inhR_acquired":      "Penicillin beta-lactam",
+    "Phe_acquired":           "Phenicol",
+    "Fcyn_acquired":          "Phosphonic acid",
+    "Rif_acquired":           "Rifamycin",
+    "Sul_acquired":           "Sulfonamide",
+    "Tet_acquired":           "Tetracycline",
+    "Bla_ESBL_acquired":      "Third-generation cephalosporin",
+    "Bla_ESBL_inhR_acquired": "Third-generation cephalosporin",
+    "Col_acquired":           "Other",
+    "Gly_acquired":           "Other",
+}
+
+# Row/legend order and colours (top -> bottom, as in the reference figure)
+AMR_CLASS_ORDER = [
+    "Aminoglycoside", "Carbapenem", "Diaminopyrimidine", "Fluoroquinolone",
+    "Macrolide", "Penicillin beta-lactam", "Phenicol", "Phosphonic acid",
+    "Rifamycin", "Sulfonamide", "Tetracycline",
+    "Third-generation cephalosporin", "Other",
+]
+AMR_CLASS_COLORS = {
+    "Aminoglycoside":                 "#4c78b0",
+    "Carbapenem":                     "#d62728",
+    "Diaminopyrimidine":              "#59a14f",
+    "Fluoroquinolone":                "#8e5ea2",
+    "Macrolide":                      "#f28e2b",
+    "Penicillin beta-lactam":         "#edc948",
+    "Phenicol":                       "#9c6b3c",
+    "Phosphonic acid":                "#e377c2",
+    "Rifamycin":                      "#8c8c8c",
+    "Sulfonamide":                    "#17becf",
+    "Tetracycline":                   "#8fd0c4",
+    "Third-generation cephalosporin": "#b07cc6",
+    "Other":                          "#999999",
+}
+
+# Genes forced into a different class than their Kleborate column says
+# (lower-case, apostrophes as '). Edit freely. These mirror the reference
+# figure, where the aac(6')/aph(3') genes sit in the "Other" block.
+AMR_GENE_CLASS_OVERRIDE = {
+    "aac(6')-ib": "Other", "aac(6')-ib'": "Other", "aac(6')-ib-cr": "Other",
+    "aph(3')-ia": "Other", "aph(3')-vi": "Other", "aph(3')-vib": "Other",
+}
+
+_AMR_SEP_RE = re.compile(r"[;,]")
+_AMR_TRUNC_RE = re.compile(r"-\d+(?:\.\d+)?%(?:,\d+(?:\.\d+)?%)?$")
+
+
+def _clean_amr_gene(token):
+    """Tidy one Kleborate gene call: drop quality marks (* ^ ?), '-NN%'
+    truncation suffixes and stray whitespace; normalise backticks."""
+    g = str(token).strip().replace("`", "'").replace("\u2019", "'")
+    g = re.sub(r"[\*\^\?]+$", "", g).strip()
+    g = _AMR_TRUNC_RE.sub("", g).strip()
+    return g
+
+
+def _amr_gene_long_table(df):
+    """One row per (genome, gene) with the gene's drug class."""
+    rows_idx, genes, classes = [], [], []
+    for col, cls in AMR_GENE_CLASS_COLUMNS.items():
+        if col not in df.columns:
+            continue
+        for idx, cell in df[col].items():
+            s = "" if pd.isna(cell) else str(cell).strip()
+            if s in ("", "-", "nan"):
+                continue
+            for tok in _AMR_SEP_RE.split(s):
+                g = _clean_amr_gene(tok)
+                if g and g != "-":
+                    rows_idx.append(idx)
+                    genes.append(g)
+                    classes.append(AMR_GENE_CLASS_OVERRIDE.get(g.lower(), cls))
+    out = pd.DataFrame({"genome": rows_idx, "gene": genes, "drug_class": classes})
+    return out.drop_duplicates()
+
+
+def _heatmap_group_labels(df):
+    """Clonal-group label per genome: its CG, or its own ST when the genome
+    has no curated clonal group (e.g. 'ST39')."""
+    def lab(row):
+        cg = row.get("clonal_group", "Unassigned")
+        if cg not in ("Unassigned", "", None) and not pd.isna(cg):
+            return cg
+        st = str(row.get(COL_ST, "")).strip()
+        if st in ("", "nan", "0", "-"):
+            return None
+        return st if st.upper().startswith("ST") else f"ST{st}"
+    return df.apply(lab, axis=1)
+
+
+def plot_amr_gene_heatmap_by_clonal_group(
+        df, min_genomes=None, min_prev=10.0,
+        filename="amr_gene_heatmap_by_clonal_group.png",
+        gene_fontsize=6.5, col_fontsize=7.5):
+    """
+    Heatmap of acquired AMR-gene prevalence within each clonal group.
+
+    min_genomes  clonal groups with fewer genomes are dropped (default
+                 MIN_GENOMES_PER_ST)
+    min_prev     a gene is shown only if it reaches this % in at least one
+                 shown clonal group
+    Column order: MDR clones (MDR_CGS, largest first) | other STs / CGs
+    (largest first) | hypervirulent clones (HV_CGS). Brackets above the
+    heatmap label the MDR and hv blocks.
+    """
+    if min_genomes is None:
+        min_genomes = MIN_GENOMES_PER_ST
+    if not any(c in df.columns for c in AMR_GENE_CLASS_COLUMNS):
+        print("  [amr heatmap] no Kleborate *_acquired columns; skipping")
+        return
+
+    work = df.copy()
+    work["_grp"] = _heatmap_group_labels(work)
+    work = work[work["_grp"].notna()]
+    sizes = work["_grp"].value_counts()
+    sizes = sizes[sizes >= min_genomes]
+    if sizes.empty:
+        print("  [amr heatmap] no clonal groups reach min_genomes; skipping")
+        return
+
+    def ordered(names):
+        return [g for g in sizes.index if g in names]
+    mdr = ordered(set(MDR_CGS))
+    hv = ordered(set(HV_CGS))
+    other = [g for g in sizes.index if g not in set(mdr) | set(hv)]
+    groups = mdr + other + hv
+
+    long = _amr_gene_long_table(work)
+    long["grp"] = work.loc[long["genome"], "_grp"].values
+    long = long[long["grp"].isin(groups)]
+    if long.empty:
+        print("  [amr heatmap] no AMR genes found; skipping")
+        return
+
+    counts = long.groupby(["gene", "grp"]).size().unstack(fill_value=0)
+    counts = counts.reindex(columns=groups, fill_value=0)
+    prev = counts.div(sizes.reindex(groups).values, axis=1) * 100
+    prev = prev[prev.max(axis=1) >= min_prev]
+    if prev.empty:
+        print(f"  [amr heatmap] no gene reaches {min_prev}%; skipping")
+        return
+
+    gene_class = (long.drop_duplicates("gene").set_index("gene")["drug_class"])
+    rows = []
+    for cls in AMR_CLASS_ORDER:
+        genes = sorted([g for g in prev.index if gene_class[g] == cls],
+                       key=str.lower)
+        rows += [(g, cls) for g in genes]
+    genes_ord = [g for g, _ in rows]
+    cls_ord = [c for _, c in rows]
+    mat = prev.loc[genes_ord, groups].values
+
+    n_r, n_c = mat.shape
+    fig_w = max(9.0, 0.30 * n_c + 5.5)
+    fig_h = max(7.0, 0.145 * n_r + 2.6)
+    fig = plt.figure(figsize=(fig_w, fig_h))
+    gs = fig.add_gridspec(1, 3, width_ratios=[n_c, 0.35, 0.35], wspace=0.03,
+                          left=0.12, right=0.72, top=0.92, bottom=0.14)
+    ax = fig.add_subplot(gs[0, 0])
+    ax_cls = fig.add_subplot(gs[0, 1], sharey=ax)
+    ax_cb = fig.add_subplot(gs[0, 2])
+
+    im = ax.imshow(mat, cmap="Reds", vmin=0, vmax=100, aspect="auto",
+                   interpolation="nearest")
+    ax.set_yticks(range(n_r))
+    ax.set_yticklabels(genes_ord, fontsize=gene_fontsize, fontweight="bold")
+    ax.set_xticks(range(n_c))
+    ax.set_xticklabels(groups, rotation=90, fontsize=col_fontsize)
+    ax.tick_params(length=2, width=0.5)
+    for s in ax.spines.values():
+        s.set_visible(False)
+
+    # thin dividers between drug-class blocks
+    for i in range(1, n_r):
+        if cls_ord[i] != cls_ord[i - 1]:
+            ax.axhline(i - 0.5, color="#777777", linewidth=0.6)
+
+    # drug-class colour strip
+    strip = np.array([[mcolors.to_rgb(AMR_CLASS_COLORS[c])] for c in cls_ord])
+    ax_cls.imshow(strip, aspect="auto", interpolation="nearest")
+    ax_cls.set_xticks([])
+    ax_cls.tick_params(left=False, labelleft=False)
+    for s in ax_cls.spines.values():
+        s.set_visible(False)
+
+    # prevalence colourbar
+    cb = fig.colorbar(im, cax=ax_cb)
+    cb.set_label("Prevalence within clonal group (%)", fontsize=8,
+                 fontweight="bold", labelpad=6)
+    cb.ax.tick_params(labelsize=6)
+    cb.outline.set_visible(False)
+
+    # MDR / hv brackets above the columns
+    trans = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
+    def bracket(first, last, text):
+        ax.plot([first - 0.4, last + 0.4], [1.012, 1.012], color="black",
+                linewidth=0.9, transform=trans, clip_on=False)
+        ax.text((first + last) / 2, 1.02, text, transform=trans, ha="center",
+                va="bottom", fontsize=7.5, fontweight="bold")
+    if mdr:
+        bracket(0, len(mdr) - 1, "MDR clones")
+    if hv:
+        bracket(n_c - len(hv), n_c - 1, "hvKp clones")
+
+    # drug-class legend
+    present = [c for c in AMR_CLASS_ORDER if c in set(cls_ord)]
+    handles = [mpatches.Patch(color=AMR_CLASS_COLORS[c], label=c) for c in present]
+    fig.legend(handles=handles, title="Drug class", loc="center left",
+               bbox_to_anchor=(0.80, 0.5), fontsize=7, title_fontsize=8,
+               frameon=True)
+
+    savefig(fig, filename)
+    print(f"  [amr heatmap] {n_r} genes x {n_c} clonal groups "
+          f"(min_genomes={min_genomes}, min_prev={min_prev}%)")
+
+
+# ============================================================================
+# AEROBACTIN (iuc) LINEAGE HELPERS + convergent-genomes-per-ST bar plot
+# (copied from kleborate_analysisv3_edited.py)
+# ============================================================================
+_IUC_LINEAGE_RE = re.compile(r"\biuc\s*(\d+[A-Za-z]?)", re.IGNORECASE)
+
+
+def iuc_lineage(cell):
+    """Aerobactin lineage label for one genome: 'iuc1', 'iuc5', ... or 'None'.
+
+    Kleborate writes the Aerobactin column as e.g. 'iuc 1', 'iuc 5' (sometimes
+    with an MGE suffix). Anything present but not matching a numbered lineage
+    is reported as 'iucOther' so unusual calls stay visible rather than being
+    silently dropped into 'None'.
+    """
+    s = "" if cell is None else str(cell).strip()
+    if s in ("", "-", "nan"):
+        return "None"
+    m = _IUC_LINEAGE_RE.search(s)
+    return f"iuc{m.group(1)}" if m else "iucOther"
+
+
+def _iuc_order(present):
+    """Canonical left-to-right iuc order, restricted to lineages seen here.
+    'None' first, then numbered lineages ascending, then iucOther last."""
+    def key(lbl):
+        m = re.fullmatch(r"iuc(\d+)([A-Za-z]?)", lbl)
+        return (0, int(m.group(1)), m.group(2)) if m else (1, 0, "")
+    named = sorted([p for p in present if p not in ("None", "iucOther")], key=key)
+    out = (["None"] if "None" in present else []) + named
+    return out + (["iucOther"] if "iucOther" in present else [])
+
+
+def plot_convergent_st_by_iuc(df, filename="amr_convergent_ST_by_iuc.png",
+                               top_n=15):
+    """PANEL D -- convergent genomes per ST, coloured by aerobactin lineage.
+
+    'Convergent' = the Lam et al. 2021 definition used throughout this script
+    (virulence_score >= CONVERGENCE_VIR_MIN AND resistance_score >=
+    CONVERGENCE_RES_MIN). ST tick labels are coloured by curated backbone --
+    red = MDR-associated CG, blue = hypervirulence-associated CG, black =
+    neither -- so both convergence routes read off the x-axis."""
+    need = [COL_VIR_SCORE, COL_RES_SCORE, "Aerobactin", COL_ST]
+    missing = [c for c in need if c not in df.columns]
+    if missing:
+        print(f"Note: missing {missing} -- skipping panel D.")
+        return
+
+    v = pd.to_numeric(df[COL_VIR_SCORE], errors="coerce")
+    r = pd.to_numeric(df[COL_RES_SCORE], errors="coerce")
+    conv = df[(v >= CONVERGENCE_VIR_MIN) & (r >= CONVERGENCE_RES_MIN)].copy()
+    if conv.empty:
+        print("Note: no convergent genomes -- skipping panel D "
+              "(an empty panel is itself worth reporting).")
+        return
+
+    conv["iuc"] = conv["Aerobactin"].apply(iuc_lineage)
+    st_counts = conv[COL_ST].value_counts()
+    st_order_d = st_counts.head(top_n).index.tolist()
+
+    iuc_present = _iuc_order(set(conv.loc[conv[COL_ST].isin(st_order_d), "iuc"]))
+    iuc_present = [i for i in iuc_present if i != "None"]  # convergent => iuc+
+    palette = plt.cm.tab20(np.linspace(0, 1, max(len(iuc_present), 1)))
+    iuc_colors = {lin: palette[i] for i, lin in enumerate(iuc_present)}
+
+    counts = (conv[conv[COL_ST].isin(st_order_d)]
+              .groupby([COL_ST, "iuc"]).size().unstack(fill_value=0)
+              .reindex(index=st_order_d, columns=iuc_present, fill_value=0))
+
+    # backbone lookup for tick-label colouring
+    hv_sts, mdr_sts = set(), set()
+    if "is_HV_ST" in conv.columns:
+        hv_sts = set(conv.loc[conv["is_HV_ST"] == True, COL_ST])
+    if "is_MDR_ST" in conv.columns:
+        mdr_sts = set(conv.loc[conv["is_MDR_ST"] == True, COL_ST])
+
+    fig, ax = plt.subplots(figsize=(max(6.0, 0.52 * len(st_order_d) + 2), 4.6))
+    xs = np.arange(len(st_order_d))
+    bottom = np.zeros(len(st_order_d))
+    for lin in iuc_present:
+        ax.bar(xs, counts[lin].values, bottom=bottom, color=iuc_colors[lin],
+               edgecolor="black", linewidth=0.5, width=0.72,
+               label=f"$\\it{{{lin[:3]}}}${lin[3:]}")
+        bottom += counts[lin].values
+
+    ax.set_xticks(xs)
+    ax.set_xticklabels(st_order_d, rotation=45, ha="right", fontweight="bold")
+    for tick, st in zip(ax.get_xticklabels(), st_order_d):
+        tick.set_color("#d62728" if st in mdr_sts
+                       else ("#1f4e9c" if st in hv_sts else "black"))
+    ax.set_ylabel("Genomes (#)", fontweight="bold")
+    ax.set_ylim(0, max(bottom.max() * 1.2, 2))
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+    ax.legend(frameon=False, fontsize=9, loc="upper right")
+    for spine in ["top", "right"]:
+        ax.spines[spine].set_visible(False)
+
+    # colour key for the tick labels
+    ax.text(0.0, -0.42,
+            "ST label colour: red = MDR-associated CG,  "
+            "blue = hypervirulence-associated CG,  black = neither",
+            transform=ax.transAxes, fontsize=8, color="#444444")
+
+    fig.tight_layout()
+    savefig(fig, filename)
+
+    print("\n" + "=" * 72)
+    print(f"Panel D -- convergent genomes per ST (top {top_n}), by iuc lineage")
+    print("=" * 72)
+    print(counts.assign(total=counts.sum(axis=1)).to_string())
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Generate Kleborate surveillance visualizations from a "
@@ -5567,26 +7201,35 @@ def parse_args():
         help=f"STs with fewer genomes than this are grouped into 'Other' "
              f"(default: {MIN_GENOMES_PER_ST})",
     )
+    parser.add_argument(
+        "--assembly-dir", dest="assembly_dir", default=ASSEMBLY_DIR,
+        help="Folder of dereplicated genome assemblies (filenames carry the "
+             "accession). If given, only Kleborate rows whose accession matches "
+             "a file here are processed. Pass an empty string to disable "
+             f"(default: {ASSEMBLY_DIR}).",
+    )
     return parser.parse_args()
 
 
 def main():
-    global KLEBORATE_TSV, METADATA_TSV, OUTPUT_DIR, MIN_GENOMES_PER_ST
+    global KLEBORATE_TSV, METADATA_TSV, OUTPUT_DIR, MIN_GENOMES_PER_ST, ASSEMBLY_DIR
 
     args = parse_args()
     KLEBORATE_TSV = args.kleborate_tsv
     METADATA_TSV = args.metadata_tsv
     OUTPUT_DIR = args.output_dir
     MIN_GENOMES_PER_ST = args.min_genomes_per_st
+    ASSEMBLY_DIR = args.assembly_dir or None  # treat "" / None alike: no filter
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     df, st_order = prepare(load_data())
     df = assign_clonal_group(df)   # <- capture the return value
+    
     print(f"Total genomes: {len(df)}")
     print(f"ST groups (incl. 'Other' for STs < {MIN_GENOMES_PER_ST} genomes): {len(st_order)}")
     print(df["pathotype"].value_counts())
-
+    report_st_summary(df)
     # Resistance/virulence-by-lineage plots should only show real lineages
     # with >= MIN_GENOMES_PER_ST genomes -- "Other" (the rare-ST catch-all)
     # is excluded here, same logic as the genotype heatmap.
@@ -5627,12 +7270,12 @@ def main():
     # resistance score, grey->blue for virulence score -- and the overall
     # pathotype breakdown. None of these are split by ST/CG, so they're
     # unaffected by MIN_GENOMES_PER_ST/"Other" filtering.
-    plot_score_distribution_bar(df, COL_RES_SCORE, RES_LABELS, "#a50f15",
+    plot_score_distribution_bar(df, COL_RES_SCORE, RES_LABELS, "#99000D",
                                  "Resistance score distribution", "Resistance score",
-                                 "resistance_score_distribution.png")
-    plot_score_distribution_bar(df, COL_VIR_SCORE, VIR_LABELS, "#08306b",
+                                 "resistance_score_distribution.png")  # ramp end matches RES_COLORS
+    plot_score_distribution_bar(df, COL_VIR_SCORE, VIR_LABELS, "#08519C",
                                  "Virulence score distribution", "Virulence score",
-                                 "virulence_score_distribution.png")
+                                 "virulence_score_distribution.png")  # ramp end matches VIR_SCORE_COLORS
     plot_pathotype_distribution(df)
 
     # Resistance vs virulence per ST, with the convergence quadrant shaded.
@@ -5641,6 +7284,8 @@ def main():
     plot_convergence_lattice(df)              # -> convergence_lattice.png
     plot_convergence_panel_a(df)              # -> convergence_lattice_panel_a.png
     plot_convergence_panel_b(df)              # -> convergence_lattice_panel_b.png
+    plot_convergent_st_by_iuc(df)             # -> amr_convergent_ST_by_iuc.png
+    plot_amr_gene_heatmap_by_clonal_group(df) # -> amr_gene_heatmap_by_clonal_group.png
     plot_convergence_scatter(df)              # -> convergence_scatter.png
                                               #    + convergence_by_ST.tsv
 
@@ -5651,23 +7296,26 @@ def main():
     plot_genotype_heatmap(df, st_order)
     plot_carbapenemase_distribution(df, st_order)
     plot_esbl_distribution(df, st_order)
-    plot_k_locus_diversity_stacked(df, st_order)
-    plot_o_locus_diversity_stacked(df, st_order)
-    plot_k_locus_top_bar(df)
-    plot_o_locus_top_bar(df)
-    plot_k_o_locus_by_st_bubble(df, st_order)              # -> k_o_locus_by_ST_bubble.png
-    plot_k_o_locus_by_clonal_group_bubble(df)               # -> k_o_locus_by_clonal_group_bubble.png
     plot_serotype_by_source(df)                             # -> serotype_by_isolation_source.png
     plot_siderophore_mucosity_by_serotype(df)               # -> siderophore_mucosity_by_serotype.png
     plot_pathotype_by_clonal_group(df)
     plot_cg_genome_counts_bar(df, cg_summary)
     plot_st_distribution_waffle(df)
     plot_st_distribution_barchart(df)
-    plot_st_locus_alluvial(df)     # -> ST_KO_type_alluvial.png
-    plot_cg_locus_alluvial(df)     # -> CG_KO_type_alluvial.png
-    plot_st_klocus_alluvial(df)    # -> ST_KO_locus_alluvial.png
-    plot_cg_klocus_alluvial(df)    # -> CG_KO_locus_alluvial.png
-
+    # K:O combination figures
+    plot_source_st_kl_otype_alluvial(df)
+    plot_source_st_kl_otype_heatmap(df)
+    plot_faceted_st_kl_o_heatmap(df, facet_by="isolation_source_clean")
+    plot_faceted_st_kl_o_heatmap(df, facet_by="region")
+    plot_st_K_O_panels(df, st_order)   # -> st_K_and_O_panels.png + ko_locus_combinations.tsv
+    plot_ko_cooccurrence_heatmap(df)   # -> ko_cooccurrence_heatmap.png
+    plot_ko_combo_ST_bars(df)          # -> ko_combo_ST_bars.png + ko_locus_combinations_by_ST.tsv
+    plot_ko_composite()                  # -> ko_composite.png (panel a+b)
+    plot_africa_kl_o_pie_map(
+    df,
+    world_path="/Users/Sandra.Babirye/KP-Project/KP_Project/110m_cultural/ne_110m_admin_0_countries.shp",country_threshold=10
+    )
+    
     # ---- ICEKp figures ----------------------------------------------------
     plot_icekp_by_st(df, st_order_no_other)   # -> icekp_variant_by_ST.png
     plot_icekp_cargo_bar(df)                  # -> icekp_cargo_class.png
@@ -5686,7 +7334,6 @@ def main():
     plot_kpvp_structure_schematic(df)         # -> kpvp_structure_schematic.png
 
     save_updated_metadata(df)
-
 
     print("\nAll figures written to:", OUTPUT_DIR)
 
