@@ -84,24 +84,26 @@ QC_ANALYSIS_PASS_FILE="${QC_ANALYSIS_DIR}/qc_passed_accessions.txt"
 # ^ distinct from QC_PASS_FILE above (filter_qc's early, cheap list). This is
 # the final, richer list — mob_recon/amrfinder/bakta read THIS one and only
 # process these accessions once qc_analysis has run (see those stage scripts).
-# The dereplicate stage later replaces this file with the representatives.
+# The dereplicate stage later overwrites this file with the dereplicated accessions.
 
 # ── Stage 07: dereplicate (Assembly-dereplicator, Mash-based) ────────────────
-# Keeps one representative genome per cluster of near-identical assemblies.
-# Runs after qc_analysis and before mob_recon / amrfinder / abricate / bakta.
+# Removes near-identical genomes (keeps one genome from each group of near-duplicates).
+# The dereplicated .fna files are written to DEREP_DIR.
 # Input genomes (first that applies):
 #   1. DEREP_INPUT_LIST - path to an accession list, one per line (optional)
 #   2. QC_ANALYSIS_PASS_FILE - the list written by qc_analysis
 #   3. every genome in ASSEMBLIES_DIR, if neither list exists
-# The representatives' accessions are written to DEREP_LIST and copied over
-# QC_ANALYSIS_PASS_FILE, so the stages above read only the representatives.
 # Clone the tool once:  git clone https://github.com/rrwick/Assembly-dereplicator
 DEREP_TOOL="${DEREP_TOOL:-${PROJECT_DIR}/Assembly-dereplicator/dereplicator.py}"
 DEREP_DISTANCE="${DEREP_DISTANCE:-0.01}"   # Mash distance threshold (0.01 ~ 99% ANI)
 DEREP_INPUT_LIST="${DEREP_INPUT_LIST:-}"   # optional path to an accession list
-DEREP_DIR="${RESULTS_DIR}/dereplicate"
-DEREP_OUT="${DEREP_DIR}/representatives"                   # representative <acc>.fna files
-DEREP_LIST="${DEREP_DIR}/dereplicated_accessions.txt"      # one accession per line
+DEREP_DIR="${RESULTS_DIR}/dereplicate"                     # dereplicated <accession>.fna files
+DEREP_LIST="${DEREP_DIR}/dereplicated_accessions.txt"      # their accessions, one per line
+
+# Folder of genomes read by the per-genome stages (mob_recon, amrfinder, abricate,
+# bakta): the dereplicated genomes. To skip dereplication, set
+# GENOMES_DIR="${ASSEMBLIES_DIR}" (or export GENOMES_DIR=... for a single run).
+GENOMES_DIR="${GENOMES_DIR:-${DEREP_DIR}}"
 
 # ── Stage 08: mob_recon ──────────────────────────────────────────────────────
 MOB_DIR="${RESULTS_DIR}/mob_recon"
@@ -114,10 +116,8 @@ AMR_DB="${PROJECT_DIR}/Databases/amrfinderplus-db/latest" # path to a pre-downlo
 #AMR_DB=""
 AMR_UPDATE_DB=true         # ignored when AMR_DB is set
 
-# ── Stage 10: abricate (VFDB virulence screen of the representative genomes) ─
-# Reads the same accession list as mob_recon / amrfinder / bakta, i.e. the
-# representatives once dereplicate has run (every genome, with a warning, if
-# no list exists yet). Install the database once:  abricate-get_db --db vfdb
+# ── Stage 10: abricate (VFDB virulence screen of the genomes in GENOMES_DIR) ──
+# Install the database once:  abricate-get_db --db vfdb
 # The combined hits file is the VFDB_FILE input of plasmid_replicon_analysis.R.
 ABRICATE_DIR="${ABRICATE_DIR:-${RESULTS_DIR}/abricate_vfdb_combined}"
 

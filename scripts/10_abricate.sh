@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # =============================================================================
-# 14_abricate.sh - stage `abricate`
+# 10_abricate.sh - stage `abricate`
 #
 # ABRicate screen against VFDB, with combined reports.
 #
-# Input : <accession>.fna in ASSEMBLIES_DIR, restricted to the accessions in
-#         QC_ANALYSIS_PASS_FILE (the representatives once `dereplicate` has run).
-#         If no list exists, every genome is screened (with a warning).
+# Input : every *.fna in GENOMES_DIR (config.sh) - the dereplicated representatives
+#         written by the `dereplicate` stage.
 # Output: ABRICATE_DIR/vfdb_hits.tsv              combined hits (#FILE = <accession>.fna)
 #         ABRICATE_DIR/vfdb_presence_absence.tsv  presence/absence summary
 #         ABRICATE_DIR/assemblies.fofn            the assemblies that were screened
@@ -18,7 +17,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROJECT_DIR="${PROJECT_DIR:-${ROOT}}"
 source "${PIPELINE_CONFIG:-${ROOT}/config.sh}"
 
-ASSEMBLIES_DIR="${ABRICATE_INPUT_DIR:-${ASSEMBLIES_DIR}}"
 THREADS="${SLURM_CPUS_PER_TASK:-${THREADS_ABRICATE}}"
 
 if [[ -n "${MODULE_LOAD:-}" ]]; then
@@ -31,8 +29,8 @@ source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate "${ENV_ABRICATE}"
 set -u
 
-if [[ ! -d "${ASSEMBLIES_DIR}" ]]; then
-    echo "[abricate] ERROR: assembly directory not found: ${ASSEMBLIES_DIR}"
+if [[ ! -d "${GENOMES_DIR}" ]]; then
+    echo "[abricate] ERROR: genome directory not found: ${GENOMES_DIR} (run the dereplicate stage first)"
     exit 1
 fi
 
@@ -49,29 +47,12 @@ fi
 
 mkdir -p "${ABRICATE_DIR}"
 
-# -- Select the genomes: accessions in the QC / dereplicated list ---------------
-GENOMES=()
-if [[ -s "${QC_ANALYSIS_PASS_FILE}" ]]; then
-    echo "[abricate] Accessions from ${QC_ANALYSIS_PASS_FILE}"
-    n_missing=0
-    while read -r acc _; do
-        [[ -z "${acc}" ]] && continue
-        f=""
-        for ext in fna fa fasta; do
-            [[ -f "${ASSEMBLIES_DIR}/${acc}.${ext}" ]] && { f="${ASSEMBLIES_DIR}/${acc}.${ext}"; break; }
-        done
-        if [[ -n "${f}" ]]; then GENOMES+=("${f}"); else n_missing=$((n_missing + 1)); fi
-    done < "${QC_ANALYSIS_PASS_FILE}"
-    [[ "${n_missing}" -gt 0 ]] && echo "[abricate] WARNING: ${n_missing} accession(s) have no assembly in ${ASSEMBLIES_DIR}"
-else
-    echo "[abricate] WARNING: ${QC_ANALYSIS_PASS_FILE} not found - screening every .fna in ${ASSEMBLIES_DIR}"
-    shopt -s nullglob
-    GENOMES=("${ASSEMBLIES_DIR}"/*.fna)
-    shopt -u nullglob
-fi
+shopt -s nullglob
+GENOMES=("${GENOMES_DIR}"/*.fna)
+shopt -u nullglob
 
 if [[ ${#GENOMES[@]} -eq 0 ]]; then
-    echo "[abricate] ERROR: no assemblies to screen in ${ASSEMBLIES_DIR}"
+    echo "[abricate] ERROR: no .fna assemblies in ${GENOMES_DIR}"
     exit 1
 fi
 

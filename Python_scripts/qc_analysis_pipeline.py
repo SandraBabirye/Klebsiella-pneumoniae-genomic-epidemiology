@@ -3,7 +3,7 @@
 Klebsiella pneumoniae — Genome QC & Dataset Assembly
 
 Usage:
-    python kleborate_qc.py \
+    python qc_analysis_pipeline.py \
         --metadata   	     Data/kpneumo_africa_metadata.tsv \
         --qc_report          Data/quality_report.tsv \
         --kleborate_output   Data/klebsiella_pneumo_complex_output.txt \
@@ -30,8 +30,21 @@ parser.add_argument("--clonal_groups", default="Data/cg_assignments.tsv")
 parser.add_argument("--outdir", default="QC_results")
 args = parser.parse_args()
 
+## Create output directory if it doesn't exist
 OUTDIR = Path(args.outdir)
-OUTDIR.mkdir(exist_ok=True)
+OUTDIR.mkdir(parents=True, exist_ok=True)
+
+## Validate input files exist
+input_files = [
+    args.metadata,
+    args.qc_report,
+    args.kleborate_output,
+    args.clonal_groups,
+]
+
+for input_file in input_files:
+    if not Path(input_file).is_file():
+        raise FileNotFoundError(f"Input file not found: {input_file}")
 
 # ── 1  Load raw data ──────────────────────────────────────────────────────────
 
@@ -80,6 +93,49 @@ clonal_raw = clonal_raw.drop_duplicates(subset="assembly")
 old_names        = list(kleb_raw.columns)
 kleb_raw.columns = [re.sub(r"^.*__", "", c) for c in old_names]
 n_stripped       = sum(o != n for o, n in zip(old_names, kleb_raw.columns))
+
+# Remove duplicate IDs before merging
+# Check for duplicate IDs, then keep one row for merging
+duplicate_ids = [
+    ("metadata", "assembly", meta_raw),
+    ("CheckM2", "Name", qc_raw),
+    ("Kleborate", "strain", kleb_raw),
+    ("clonal groups", "assembly", clonal_raw),
+]
+
+for table_name, column, table in duplicate_ids:
+    duplicate_count = table[column].duplicated().sum()
+    if duplicate_count:
+        print(
+            f"WARNING: {table_name} contains {duplicate_count} "
+            f"duplicate {column} rows."
+        )
+
+meta_raw = meta_raw.drop_duplicates(subset="assembly")
+qc_raw = qc_raw.drop_duplicates(subset="Name")
+kleb_raw = kleb_raw.drop_duplicates(subset="strain")
+clonal_raw = clonal_raw.drop_duplicates(subset="assembly")
+
+required_metadata = {"assembly", "length", "contigs", "n50"}
+required_qc = {"Name", "Completeness", "Contamination"}
+required_kleborate = {"strain", "species", "ST"}
+required_clonal = {"assembly", "clonal_group"}
+
+missing = {
+    "metadata": required_metadata - set(meta_raw.columns),
+    "CheckM2": required_qc - set(qc_raw.columns),
+    "Kleborate": required_kleborate - set(kleb_raw.columns),
+    "clonal groups": required_clonal - set(clonal_raw.columns),
+}
+
+for table_name, missing_columns in missing.items():
+    if missing_columns:
+        raise ValueError(
+            f"{table_name} is missing required columns: "
+            f"{sorted(missing_columns)}"
+        )
+
+
 print(f"Kleborate: stripped prefixes from {n_stripped}/{len(old_names)} columns.")
 
 print(f"Raw counts — metadata: {len(meta_raw)}  CheckM2: {len(qc_raw)}  "
@@ -126,10 +182,16 @@ def record(step, label, df_prev, df_curr):
         "n": len(df_curr), "n_lost": len(df_prev) - len(df_curr)
     })
 
-# Step 0 — isolates with a collection year (true denominator)
-step0 = working.dropna(subset=["collection_year"])
-n0    = len(step0)
-attrition_rows.append({"step": "0", "filter": "Has collection year", "n": n0, "n_lost": 0})
+
+# Step 0 — all genomes with CheckM2 and metadata/Kleborate merge results
+step0 = working.copy()
+n0 = len(step0)
+attrition_rows.append({
+    "step": "0",
+    "filter": "Initial merged CheckM2 dataset",
+    "n": n0,
+    "n_lost": 0,
+})
 
 step1 = step0[step0["length"].between(4_800_000, 6_800_000)]
 record("1", "Assembly size 4.8–6.8 Mb", step0, step1)
@@ -161,7 +223,7 @@ print(f"Total CheckM2 genomes    : {len(working)}")
 # ── 5  Attrition diagram ──────────────────────────────────────────────────────
 
 LABEL_MAP = {
-    "Has collection year":        "Has collection\nyear",
+    "Initial merged CheckM2 dataset": "Initial merged\nCheckM2 dataset",
     "Assembly size 4.8–6.8 Mb":  "Assembly\n4.8–6.8 Mb",
     "Contig count ≤ 500":        "Contigs\n≤ 500",
     "N50 ≥ 50,000 bp":           "N50\n≥ 50 kb",
@@ -190,7 +252,7 @@ for row, yp in zip(att.itertuples(), y):
                 ha="left", va="center", color="#E74C3C", fontsize=8, fontweight="bold")
 
 ax.set_yticks(y)
-ax.set_yticklabels(att["label"].tolist()[::-1], fontsize=8.5)
+ax.set_yticklabels(att["label"].tolist(), fontsize=8.5)
 ax.set_xlabel("Number of isolates", fontsize=10)
 ax.set_title("Genome QC Attrition", fontsize=12, fontweight="bold", loc="left")
 ax.set_xlim(0, n0 * 1.38)
@@ -228,11 +290,16 @@ def shorten_species(val):
     return "Unassigned"
 
 sp = (
-    step0["species"].apply(shorten_species)
+    working["species"].apply(shorten_species)
     .value_counts()
     .rename_axis("species_short").reset_index(name="n")
 )
-sp["pct"] = 100 * sp["n"] / sp["n"].sum()
+species_total = sp["n"].sum()
+sp["pct"] = (
+    100 * sp["n"] / species_total
+    if species_total
+    else 0.0
+)
 sp = sp.sort_values("n")   # ascending so longest bar is at top in barh
 
 fig2, ax2 = plt.subplots(figsize=(8, 4))
@@ -308,6 +375,8 @@ metadata  = meta_passed.merge(qc_sub, left_on="assembly", right_on="Name", how="
 metadata = metadata.merge(clonal_raw, on="assembly", how="left")
 n_with_cg = metadata["clonal_group"].notna().sum()
 print(f"\nClonal group matched for {n_with_cg}/{len(metadata)} QC-passed isolates.")
+n_missing_cg = len(metadata) - n_with_cg
+print(f"QC-passed isolates absent from clonal-group table: {n_missing_cg}")
 
 # Breakdown of how those calls were made (curated CG member vs minor lineage
 # vs incomplete/unassigned), so it's obvious at a glance how much of the
@@ -360,9 +429,17 @@ if "ST" in kleborate.columns:
     st_counts          = kleborate["ST"].value_counts()   # full-resolution labels
     n_singleton_st      = int((st_counts == 1).sum())
     n_singleton_genomes = int(st_counts[st_counts == 1].sum())
-    pct_singleton_st     = 100 * n_singleton_st / n_st_full
-    pct_singleton_genome = 100 * n_singleton_genomes / len(kleborate)
+    pct_singleton_st = (
+    100 * n_singleton_st / n_st_full
+    if n_st_full
+    else 0.0
+      )
 
+    pct_singleton_genome = (
+    100 * n_singleton_genomes / len(kleborate)
+    if len(kleborate)
+    else 0.0
+        )
     print(f"\nDistinct STs (full resolution, incl. -LV as separate labels): {n_st_full}")
     print(f"Distinct STs (collapsed, LV merged into parent ST):            {n_st_collapsed}")
     print(f"Locus-variant (-LV) calls: {n_lv_calls}  (spanning {n_lv_parent} distinct parent STs)")

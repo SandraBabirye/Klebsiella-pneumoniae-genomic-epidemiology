@@ -54,7 +54,9 @@ Output columns: strain, ST, exact_st, profile, clonal_group, basis, note
 import argparse
 import re
 import sys
+import csv
 from collections import Counter, defaultdict
+from pathlib import Path
 
 LOCI = ["gapA", "infB", "mdh", "pgi", "phoE", "rpoB", "tonB"]
 
@@ -106,13 +108,18 @@ def build_st_to_cg(curated):
 
 
 def base_st(value):
-    """'ST152' or 'ST48-1LV' -> 152/48 ; returns (int, is_exact)."""
+    """Convert ST152, 152, ST48-1LV or 48-1LV to (number, is_exact)."""
     if value is None:
         return None, False
-    m = re.match(r"^ST(\d+)(-\d+LV)?$", str(value).strip())
-    if not m:
+
+    value = str(value).strip()
+    match = re.match(r"^(?:ST)?(\d+)(-\d+LV)?$", value, re.IGNORECASE)
+
+    if not match:
         return None, False
-    return int(m.group(1)), (m.group(2) is None)
+
+    is_exact = match.group(2) is None
+    return int(match.group(1)), is_exact
 
 
 def read_kleborate(path):
@@ -141,27 +148,24 @@ def read_kleborate(path):
             }
 
 
-def load_reference_profiles(path):
-    """Read a PubMLST-style profiles table -> {ST(int): profile tuple}."""
-    profiles = {}
-    with open(path, newline="") as fh:
-        header = fh.readline().rstrip("\n").split("\t")
-        idx = {name: i for i, name in enumerate(header)}
-        st_key = "ST" if "ST" in idx else header[0]
-        for l in LOCI:
-            if l not in idx:
-                sys.exit(f"ERROR: --profiles file lacks locus column '{l}'.")
-        for line in fh:
-            if not line.strip():
-                continue
-            row = line.rstrip("\n").split("\t")
-            try:
-                st = int(row[idx[st_key]])
-            except ValueError:
-                continue
-            profiles[st] = tuple(row[idx[l]].strip() for l in LOCI)
-    return profiles
 
+def load_reference_profiles(path):
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        sample = fh.read(4096)
+        fh.seek(0)
+        delimiter = "\t" if "\t" in sample else ","
+        reader = csv.DictReader(fh, delimiter=delimiter)
+
+        profiles = {}
+        for row in reader:
+            try:
+                st = int(row.get("ST", "").strip())
+            except (TypeError, ValueError):
+                continue
+
+            profiles[st] = tuple(row[locus].strip() for locus in LOCI)
+
+    return profiles
 
 def derive_founder_profiles_from_data(records):
     """Fallback: canonical profile per ST = its most common exact-call profile."""
@@ -199,7 +203,7 @@ def assign(records, curated, founders, do_slv=True):
         prof = r["profile"]
         cg, basis, note = None, None, None
 
-        if "-" in prof or any(x in ("", "nan") for x in prof):
+        if "-" in prof or any(value in ("", "nan", "-", "*") for value in prof):
             cg, basis, note = "incomplete_profile", "unassigned", \
                 "profile has a missing/ambiguous locus; not placed"
         elif exact and st in st2cg:
@@ -305,6 +309,15 @@ def main():
     summary = summarize(rows)
     write_tsv(summary, args.summary,
               ["clonal_group", "genomes", "n_STs", "curated", "SLV_rescued"])
+    output_path = Path(args.output)
+    summary_path = Path(args.summary)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+
+    write_tsv(rows, str(output_path), cols)
+    write_tsv(summary, str(summary_path),
+                ["clonal_group", "genomes", "n_STs", "curated", "SLV_rescued"])
 
     # --- console report ---
     n = len(rows)

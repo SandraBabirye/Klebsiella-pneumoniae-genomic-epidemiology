@@ -39,11 +39,11 @@ Use another config with `--config configs/run2.sh`. On clusters with environment
 | `kleborate` | Kleborate | KpSC typing: MLST, K/O loci, virulence, AMR (all genomes) | `klebsiella_analysis` |
 | `clonal_groups` | `assign_clonal_groups.py` | Clonal-group assignment from Kleborate's ST calls | `klebsiella_analysis` |
 | `qc_analysis` | `qc_analysis_pipeline.py` | Final multi-criteria QC; writes the QC-passed accession list | `klebsiella_analysis` |
-| **`dereplicate`** | Assembly-dereplicator (Mash) | Removes genome redundancy: one representative per near-identical cluster; the stages below process only these | `mash` |
-| `mob_recon` | MOB-suite | Plasmid reconstruction (representative genomes) | `mob_suite_env` |
-| `amrfinder` | AMRFinderPlus | AMR / virulence / stress gene screen (representative genomes) | `amrfinder` |
-| `abricate` | ABRicate (VFDB) | Virulence gene screen of the representative genomes | `abricate` |
-| `bakta` | Bakta | Genome annotation (representative genomes) | `bakta_env` |
+| **`dereplicate`** | Assembly-dereplicator (Mash) | Removes near-identical genomes (keeps one per group); the stages below read the dereplicated genomes | `mash` |
+| `mob_recon` | MOB-suite | Plasmid reconstruction (dereplicated genomes) | `mob_suite_env` |
+| `amrfinder` | AMRFinderPlus | AMR / virulence / stress gene screen (dereplicated genomes) | `amrfinder` |
+| `abricate` | ABRicate (VFDB) | Virulence gene screen of the dereplicated genomes | `abricate` |
+| `bakta` | Bakta | Genome annotation (dereplicated genomes) | `bakta_env` |
 | `panaroo` | Panaroo | Pangenome + core gene alignment (from Bakta `.gff3`) | `panaroo_env` |
 | `iqtree` | IQ-TREE 2 | ML tree from the core gene alignment | `iqtree2` |
 | `eggnog` | eggNOG-mapper | Functional annotation of the pangenome reference | `eggnog` |
@@ -189,7 +189,7 @@ Everything is written under `RESULTS_DIR` (default `Results/`).
 | `kleborate` | `kleborate/klebsiella_pneumo_complex_output.txt` |
 | `clonal_groups` | `clonal_groups/cg_assignments.tsv`, `cg_summary.tsv` |
 | `qc_analysis` | `qc_analysis/metadata_qc_passed.tsv`, `kleborate_qc_passed.tsv`, `qc_passed_accessions.txt` (QC-passed list), attrition and species plots |
-| `dereplicate` | `dereplicate/representatives/`, `dereplicated_accessions.txt`; the accessions are also written to `qc_analysis/qc_passed_accessions.txt`, which the stages below read |
+| `dereplicate` | `dereplicate/*.fna` (the dereplicated genomes, read by `mob_recon`, `amrfinder`, `abricate` and `bakta` as `GENOMES_DIR`), `dereplicate/dereplicated_accessions.txt` |
 | `mob_recon` | `mob_recon/` with a merged `summary/` |
 | `amrfinder` | `amrfinder/all_amrfinder_results.tsv` |
 | `abricate` | `abricate_vfdb_combined/vfdb_hits.tsv`, `vfdb_presence_absence.tsv`, `assemblies.fofn` |
@@ -216,7 +216,7 @@ match this pipeline's folder names, so check each script's config block before r
 
 ```bash
 python3 Python_scripts/kleborate_analysis.py -k kleborate_qc_passed.tsv -m metadata_qc_passed.tsv \
-        -o <dir> [--assembly-dir Results/dereplicate/representatives]
+        -o <dir> [--assembly-dir Results/dereplicate]
 python3 Python_scripts/temporal_dynamics.py -i metadata_with_pathotype_cg.tsv -a <hAMRonization_report> -o <dir>
 ```
 

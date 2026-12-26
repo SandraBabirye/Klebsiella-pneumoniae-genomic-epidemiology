@@ -1,83 +1,68 @@
 #!/usr/bin/env bash
-# STEP 07 — AMRFinderPlus, one genome at a time
+# STEP 09 — AMRFinderPlus screen, one genome at a time, then merge
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "${PIPELINE_CONFIG:-${ROOT}/config.sh}"
 
-[[ -n "${MODULE_LOAD:-}" ]] && module load ${MODULE_LOAD}
-
+[[ -n "${MODULE_LOAD}" ]] && module load ${MODULE_LOAD}
 unset PYTHONPATH
-set +u
+set +u   # conda's activate/deactivate scripts reference unset vars
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate "${ENV_AMR}"
 set -u
 
+THREADS=${SLURM_CPUS_PER_TASK:-${THREADS_AMR}}
 mkdir -p "${AMR_DIR}"
 
+# ── Database: use a pre-downloaded one if given, else update the default DB ──
 DB_FLAG=()
-
-if [[ -n "${AMR_DB:-}" ]]; then
+if [[ -n "${AMR_DB}" ]]; then
+    [[ -d "${AMR_DB}" ]] || { echo "[amrfinder] ERROR: AMR_DB not found: ${AMR_DB}"; exit 1; }
+    echo "[amrfinder] using database: ${AMR_DB}"
     DB_FLAG=(--database "${AMR_DB}")
-elif [[ "${AMR_UPDATE_DB:-false}" == "true" ]]; then
-    amrfinder -u ||
-        echo "[amrfinder] WARNING: database update failed"
+elif [[ "${AMR_UPDATE_DB}" == true ]]; then
+    echo "[amrfinder] updating database"
+    amrfinder -u || echo "[amrfinder] WARNING: DB update failed, using existing DB"
 fi
-
 amrfinder -V > "${AMR_DIR}/amrfinder_version.txt" 2>&1 || true
 
-GENOMES=()
+# ── Genomes: every .fna in GENOMES_DIR (the dereplicated representatives) ─────
+[[ -d "${GENOMES_DIR}" ]] || { echo "[amrfinder] ERROR: genome directory not found: ${GENOMES_DIR} (run the dereplicate stage first)"; exit 1; }
+mapfile -t GENOMES < <(find "${GENOMES_DIR}" -maxdepth 1 -name '*.fna' | sort)
+[[ ${#GENOMES[@]} -gt 0 ]] || { echo "[amrfinder] ERROR: no .fna files in ${GENOMES_DIR}"; exit 1; }
+echo "[amrfinder] ${#GENOMES[@]} genomes from ${GENOMES_DIR}"
 
-if [[ -s "${QC_ANALYSIS_PASS_FILE}" ]]; then
-    while read -r ACCESSION _; do
-        [[ -n "${ACCESSION}" ]] &&
-            GENOMES+=("${ASSEMBLIES_DIR}/${ACCESSION}.fna")
-    done < "${QC_ANALYSIS_PASS_FILE}"
-else
-    while read -r FNA; do
-        GENOMES+=("${FNA}")
-    done < <(find "${ASSEMBLIES_DIR}" -maxdepth 1 -name "*.fna" | sort)
-fi
-
-RESULT_FILES=()
-
+# ── Screen each genome (skip ones already done) ──────────────────────────────
 for FNA in "${GENOMES[@]}"; do
-    if [[ ! -f "${FNA}" ]]; then
-        echo "[amrfinder] WARNING: missing ${FNA}, skipping"
+    [[ -f "${FNA}" ]] || { echo "[amrfinder] WARNING: missing ${FNA}, skipping"; continue; }
+    BASE=$(basename "${FNA}" .fna)
+    OUT="${AMR_DIR}/${BASE}_amrfinder.tsv"
+
+    if [[ -s "${OUT}" ]]; then
+        echo "[amrfinder] skip ${BASE} (already done)"
         continue
     fi
 
-    NAME="$(basename "${FNA}" .fna)"
-    OUTPUT="${AMR_DIR}/${NAME}_amrfinder.tsv"
-
-    if [[ -s "${OUTPUT}" ]]; then
-        echo "[amrfinder] ${NAME} already processed"
-        RESULT_FILES+=("${OUTPUT}")
-        continue
-    fi
-
-    echo "[amrfinder] Screening ${NAME}"
-
+    echo "[amrfinder] screening ${BASE}"
     amrfinder \
-        --nucleotide "${FNA}" \
+        -n "${FNA}" \
+        --organism "${AMR_ORGANISM}" \
+        --plus \
         "${DB_FLAG[@]}" \
-        --output "${OUTPUT}"
-
-    if [[ -s "${OUTPUT}" ]]; then
-        RESULT_FILES+=("${OUTPUT}")
-    fi
+        --name "${BASE}" \
+        --threads "${THREADS}" \
+        -o "${OUT}"
 done
 
-if [[ ${#RESULT_FILES[@]} -eq 0 ]]; then
-    echo "[amrfinder] ERROR: no AMRFinder results were produced"
-    exit 1
-fi
-
+# ── Merge the per-sample outputs of the genomes in GENOMES_DIR (keep one header)
+# (only these genomes, so outputs left over from earlier runs are not included)
 MERGED="${AMR_DIR}/all_amrfinder_results.tsv"
+FILES=()
+for FNA in "${GENOMES[@]}"; do
+    F="${AMR_DIR}/$(basename "${FNA}" .fna)_amrfinder.tsv"
+    [[ -s "${F}" ]] && FILES+=("${F}")
+done
+awk 'FNR==1 && NR!=1 {next} {print}' "${FILES[@]}" > "${MERGED}"
+echo "[amrfinder] merged -> ${MERGED} ($(( $(wc -l < "${MERGED}") - 1 )) rows)"
 
-awk '
-    FNR == 1 && NR != 1 { next }
-    { print }
-' "${RESULT_FILES[@]}" > "${MERGED}"
-
-echo "[amrfinder] Done. Results: ${MERGED}"
+echo "[amrfinder] Done. Outputs in ${AMR_DIR}"
