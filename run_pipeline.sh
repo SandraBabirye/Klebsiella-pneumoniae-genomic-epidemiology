@@ -22,20 +22,20 @@ usage() {
 # Map a stage name to its script (empty = invalid stage).
 script_for() {
     case "$1" in
-        download)      echo "01_download.sh"      ;;
-        checkm)        echo "02_checkm.sh"        ;;
-        filter_qc)     echo "03_filter_qc.sh"     ;;
-        kleborate)     echo "04_kleborate.sh"     ;;
-        mob_recon)     echo "05_mob_recon.sh"     ;;
-        amrfinder)     echo "06_amrfinder.sh"     ;;
-        bakta)         echo "07_bakta.sh"         ;;
-        panaroo)       echo "08_panaroo.sh"       ;;
-        eggnog)        echo "09_eggnog.sh"        ;;
-        clonal_groups) echo "10_clonal_groups.sh" ;;
-        qc_analysis)   echo "11_qc_analysis.sh"   ;;
-        iqtree)        echo "12_iqtree.sh"        ;;
-        dereplicate)   echo "13_dereplicate.sh"   ;;
-        abricate)      echo "14_abricate.sh"      ;;
+        download)      echo "01_download.sh"     ;;
+        checkm)        echo "02_checkm.sh"       ;;
+        filter_qc)     echo "03_filter_qc.sh"    ;;
+        kleborate)     echo "04_kleborate.sh"    ;;
+        clonal_groups) echo "05_clonal_groups.sh";;
+        qc_analysis)   echo "06_qc_analysis.sh"  ;;
+        dereplicate)   echo "07_dereplicate.sh"  ;;
+        mob_recon)     echo "08_mob_recon.sh"    ;;
+        amrfinder)     echo "09_amrfinder.sh"    ;;
+        abricate)      echo "10_abricate.sh"     ;;
+        bakta)         echo "11_bakta.sh"        ;;
+        panaroo)       echo "12_panaroo.sh"      ;;
+        iqtree)        echo "13_iqtree.sh"       ;;
+        eggnog)        echo "14_eggnog.sh"       ;;
         *)             echo ""                    ;;
     esac
 }
