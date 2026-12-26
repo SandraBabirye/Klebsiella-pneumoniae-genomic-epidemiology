@@ -1,4 +1,4 @@
-# Klebsiella pneumoniae Pipeline
+# Analysis workflow Pipeline
 
 A config-driven, HPC-agnostic pipeline for genomic epidemiology of *Klebsiella pneumoniae*:
 download assemblies, QC them, type them, dereplicate, and run plasmid, AMR, annotation,
