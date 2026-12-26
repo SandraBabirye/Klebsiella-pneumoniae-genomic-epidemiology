@@ -5,13 +5,14 @@
 #
 #   bash run_pipeline.sh --stage checkm
 #   bash run_pipeline.sh --stage download,checkm
+#   bash run_pipeline.sh --stage dereplicate
 #   bash run_pipeline.sh --stage all
 # =============================================================================
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 CONFIG="${ROOT}/config.sh"
-ALL="download checkm filter_qc kleborate clonal_groups qc_analysis mob_recon amrfinder bakta panaroo eggnog"
+ALL="download checkm filter_qc kleborate clonal_groups qc_analysis dereplicate mob_recon amrfinder abricate bakta panaroo iqtree eggnog"
 
 usage() {
     echo "Usage: bash run_pipeline.sh --stage <name[,name...]|all> [--config file]"
@@ -21,19 +22,21 @@ usage() {
 # Map a stage name to its script (empty = invalid stage).
 script_for() {
     case "$1" in
-        download)     	echo "01_download.sh"      ;;
-        checkm)       	echo "02_checkm.sh"        ;;
-        filter_qc)    	echo "03_filter_qc.sh"     ;;
-        kleborate)    	echo "04_kleborate.sh"     ;;
-        mob_recon)    	echo "05_mob_recon.sh"     ;;
-        amrfinder)    	echo "06_amrfinder.sh"     ;;
-        bakta)        	echo "07_bakta.sh"         ;;
-        panaroo)      	echo "08_panaroo.sh"       ;;
-        eggnog)       	echo "09_eggnog.sh"        ;;
-        clonal_groups) 	echo "10_clonal_groups.sh" ;;
-        qc_analysis)  	echo "11_qc_analysis.sh"   ;;
-        iqtree)       	echo "12_iqtree.sh"        ;;
-        *)            	echo ""                    ;;
+        download)      echo "01_download.sh"      ;;
+        checkm)        echo "02_checkm.sh"        ;;
+        filter_qc)     echo "03_filter_qc.sh"     ;;
+        kleborate)     echo "04_kleborate.sh"     ;;
+        mob_recon)     echo "05_mob_recon.sh"     ;;
+        amrfinder)     echo "06_amrfinder.sh"     ;;
+        bakta)         echo "07_bakta.sh"         ;;
+        panaroo)       echo "08_panaroo.sh"       ;;
+        eggnog)        echo "09_eggnog.sh"        ;;
+        clonal_groups) echo "10_clonal_groups.sh" ;;
+        qc_analysis)   echo "11_qc_analysis.sh"   ;;
+        iqtree)        echo "12_iqtree.sh"        ;;
+        dereplicate)   echo "13_dereplicate.sh"   ;;
+        abricate)      echo "14_abricate.sh"      ;;
+        *)             echo ""                    ;;
     esac
 }
 
