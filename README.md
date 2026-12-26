@@ -143,7 +143,7 @@ overrides the `THREADS_*` values from `config.sh`.
 ```bash
 bash submit_bakta_array.sh 10 8 16G     # [max_concurrent] [cpus] [mem]
 ```
-It counts the genomes (same QC-passed logic as `scripts/07_bakta.sh`) and submits
+It counts the genomes (same QC-passed logic as `scripts/11_bakta.sh`) and submits
 `slurm/bakta_array.slurm`; finished genomes are skipped, so resubmitting is safe. Chain the
 downstream stages so they start only after the whole array succeeds:
 ```bash
@@ -235,7 +235,6 @@ install.packages(c("ape","dplyr","readr","tidyr","tibble","forcats","ggplot2","g
 BiocManager::install(c("ggtree","ggtreeExtra"))
 ```
 </details>
-
 
 ## Citing the tools
 
