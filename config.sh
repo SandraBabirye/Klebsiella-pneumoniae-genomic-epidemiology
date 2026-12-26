@@ -115,7 +115,7 @@ QC_ANALYSIS_PASS_FILE="${QC_ANALYSIS_DIR}/qc_passed_accessions.txt"
 # ^ distinct from QC_PASS_FILE above (filter_qc's early, cheap list). This is
 # the final, richer list — mob_recon/amrfinder/bakta read THIS one and only
 # process these accessions once qc_analysis has run (see those stage scripts).
-# The dereplicate stage later narrows this same file to the representatives.
+# The dereplicate stage later replaces this file with the representatives.
 
 # ── Stage 12: IQ-TREE (ML tree from Panaroo's core gene alignment) ───────────
 IQTREE_DIR="${RESULTS_DIR}/iqtree"
@@ -124,23 +124,21 @@ IQTREE_BOOTSTRAP=false           # true = ultrafast bootstrap (-B), false = none
 IQTREE_BOOTSTRAP_REPLICATES=1000
 
 # ── Stage 13: dereplicate (Assembly-dereplicator, Mash-based) ────────────────
-# Removes genome redundancy before the heavy per-genome stages. Runs after
-# qc_analysis and BEFORE mob_recon / amrfinder / abricate / bakta (so also panaroo
-# and iqtree). It dereplicates the QC-passed genomes, then replaces
-# QC_ANALYSIS_PASS_FILE - the list those stages already read - with the list of
-# representatives, so they process one genome per near-identical cluster with
-# no change to their scripts. The full QC-passed list is kept as
-# QC_PRE_DEREP_FILE. If qc_analysis is re-run it writes a fresh QC list;
-# dereplicate detects that and redoes itself automatically.
+# Keeps one representative genome per cluster of near-identical assemblies.
+# Runs after qc_analysis and before mob_recon / amrfinder / abricate / bakta.
+# Input genomes (first that applies):
+#   1. DEREP_INPUT_LIST - path to an accession list, one per line (optional)
+#   2. QC_ANALYSIS_PASS_FILE - the list written by qc_analysis
+#   3. every genome in ASSEMBLIES_DIR, if neither list exists
+# The representatives' accessions are written to DEREP_LIST and copied over
+# QC_ANALYSIS_PASS_FILE, so the stages above read only the representatives.
 # Clone the tool once:  git clone https://github.com/rrwick/Assembly-dereplicator
 DEREP_TOOL="${DEREP_TOOL:-${PROJECT_DIR}/Assembly-dereplicator/dereplicator.py}"
-DEREP_DISTANCE="${DEREP_DISTANCE:-0.01}"   # Mash distance threshold (0.01 ~ 99% ANI);
-                                           # genomes closer than this are collapsed
+DEREP_DISTANCE="${DEREP_DISTANCE:-0.01}"   # Mash distance threshold (0.01 ~ 99% ANI)
+DEREP_INPUT_LIST="${DEREP_INPUT_LIST:-}"   # optional path to an accession list
 DEREP_DIR="${RESULTS_DIR}/dereplicate"
 DEREP_OUT="${DEREP_DIR}/representatives"                   # representative <acc>.fna files
 DEREP_LIST="${DEREP_DIR}/dereplicated_accessions.txt"      # one accession per line
-QC_PRE_DEREP_FILE="${QC_ANALYSIS_DIR}/qc_passed_accessions.pre_dereplication.txt"
-DEREP_FORCE="${DEREP_FORCE:-false}"        # true = redo even if already applied
 
 # ── Stage 14: abricate (VFDB virulence screen of the representative genomes) ─
 # Reads the same accession list as mob_recon / amrfinder / bakta, i.e. the
