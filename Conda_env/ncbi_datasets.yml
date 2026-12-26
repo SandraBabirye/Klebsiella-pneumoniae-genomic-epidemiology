@@ -2,15 +2,5 @@ name: ncbi_datasets
 channels:
   - conda-forge
   - bioconda
-  - defaults
-  - r
-  - https://repo.anaconda.com/pkgs/main
-  - https://repo.anaconda.com/pkgs/r
 dependencies:
-  - _openmp_mutex=4.5
-  - ca-certificates=2026.5.20
-  - libgcc=15.2.0
-  - libgomp=15.2.0
-  - ncbi-datasets-cli=18.25.1
-  - unzip=6.0
-prefix: /etc/ace-data/home/sbabirye/.conda/envs/ncbi_datasets
+  - ncbi-datasets-cli>=18.0
