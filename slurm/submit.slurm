@@ -14,10 +14,14 @@
 #   kleborate      64 / 32G / UNLIMITED     panaroo    32 / 64G / UNLIMITED
 #   clonal_groups   4 /  8G / 00:30:00      eggnog     32 / 80G / UNLIMITED
 #   qc_analysis     4 / 16G / 01:00:00
+#   dereplicate    32 / 64G / UNLIMITED     (run before mob_recon/amrfinder/abricate/bakta;
+#                                             slurm/dereplicate.slurm)
+#   abricate        4 /  8G / 12:00:00
 # kleborate/mob_recon/amrfinder/bakta loop over genomes one at a time. For
 # large sets, submit them as a SLURM array (one genome per task) or raise the
 # thread count. mob_recon/amrfinder/bakta only process the accessions in
-# Results/qc_analysis/qc_passed_accessions.txt once qc_analysis has run.
+# Results/qc_analysis/qc_passed_accessions.txt once qc_analysis has run;
+# dereplicate narrows that list to one genome per cluster, so run it before them.
 # =============================================================================
 #SBATCH --job-name=kp_stage
 #SBATCH --output=logs/%x_%j.log
