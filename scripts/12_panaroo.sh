@@ -15,22 +15,23 @@ THREADS=${SLURM_CPUS_PER_TASK:-${THREADS_PANAROO}}
 mkdir -p "${PANAROO_DIR}"
 
 # ── Collect Bakta's .gff3 outputs ────────────────────────────────────────────
-GFFS=$(find "${BAKTA_DIR}" -name "*.gff3")
-if [[ -z "${GFFS}" ]]; then
-    echo "[panaroo] ERROR: no .gff3 files found in ${BAKTA_DIR} (run 'bakta' first)"
+GFF_FILES=()
+
+while read -r GFF; do
+    GFF_FILES+=("${GFF}")
+done < <(find "${BAKTA_DIR}" -type f -name "*.gff3" | sort)
+
+if [[ ${#GFF_FILES[@]} -eq 0 ]]; then
+    echo "[panaroo] ERROR: no GFF3 files found"
     exit 1
 fi
-echo "[panaroo] Found $(echo "${GFFS}" | wc -l) annotated genome(s)"
 
-# ── Run Panaroo ───────────────────────────────────────────────────────────────
-echo "[panaroo] Running pangenome analysis (${THREADS} threads, clean-mode=${PANAROO_CLEAN_MODE})"
 panaroo \
-    -i ${GFFS} \
+    -i "${GFF_FILES[@]}" \
     -o "${PANAROO_DIR}" \
     --clean-mode "${PANAROO_CLEAN_MODE}" \
     --remove-invalid-genes \
     -a core \
-    --core_threshold "${PANAROO_CORE_THRESHOLD}"  \
+    --core_threshold "${PANAROO_CORE_THRESHOLD}" \
     -t "${THREADS}"
-
 echo "[panaroo] Done. Pangenome reference: ${PANAROO_DIR}/pan_genome_reference.fa"
