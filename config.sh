@@ -66,38 +66,7 @@ KLEBORATE_PREFIX="kpsc"    # NOTE: with preset "kpsc" Kleborate always writes
                             # below assumes that filename.
 KLEBORATE_OUTPUT="${KLEBORATE_DIR}/klebsiella_pneumo_complex_output.txt"
 
-# ── Stage 05: mob_recon ──────────────────────────────────────────────────────
-MOB_DIR="${RESULTS_DIR}/mob_recon"
-
-# ── Stage 06: AMRFinderPlus ──────────────────────────────────────────────────
-AMR_DIR="${RESULTS_DIR}/amrfinder"
-AMR_ORGANISM="Klebsiella_pneumoniae"
-AMR_DB="${PROJECT_DIR}/Databases/amrfinderplus-db/latest" # path to a pre-downloaded DB (e.g. Databases/amrfinderplus-db);
-# leave empty to let amrfinder use/update its own default DB
-#AMR_DB=""
-AMR_UPDATE_DB=true         # ignored when AMR_DB is set
-
-# ── Stage 07: Bakta ──────────────────────────────────────────────────────────
-BAKTA_DB="${PROJECT_DIR}/Databases/db"
-BAKTA_DIR="${RESULTS_DIR}/bakta"
-BAKTA_GENUS="Klebsiella"
-BAKTA_SPECIES="pneumoniae"
-BAKTA_GRAM="-"
-
-# ── Stage 08: Panaroo (pangenome, runs on Bakta's .gff3 outputs) ─────────────
-PANAROO_DIR="${RESULTS_DIR}/panaroo"
-PANAROO_CLEAN_MODE="strict"       # strict | moderate | sensitive
-PANAROO_CORE_THRESHOLD="0.98" # Core-genome sample threshold (default=0.95)
-
-# ── Stage 09: eggNOG-mapper (runs on Panaroo's pangenome reference) ──────────
-EGGNOG_DB="${PROJECT_DIR}/eggnog_db"
-EGGNOG_INPUT_FA="${PANAROO_DIR}/pan_genome_reference.fa"   # Panaroo's output
-EGGNOG_DIR="${RESULTS_DIR}/eggnog"
-EGGNOG_PREFIX="kp"
-EGGNOG_ITYPE="CDS"
-EGGNOG_TRANS_TABLE=11
-
-# ── Stage 10: clonal group assignment (runs on Kleborate's output) ───────────
+# ── Stage 05: clonal group assignment (runs on Kleborate's output) ───────────
 CLONAL_DIR="${RESULTS_DIR}/clonal_groups"
 CLONAL_PROFILES="${PROJECT_DIR}/klebsiella_profiles.txt"   # PubMLST profiles
                             # table; leave empty to fall back to profiles
@@ -105,7 +74,7 @@ CLONAL_PROFILES="${PROJECT_DIR}/klebsiella_profiles.txt"   # PubMLST profiles
 CLONAL_SLV_RESCUE=true     # false = keep singletons as their own ST; don't
                             # merge single-locus variants into a nearby CG
 
-# ── Stage 11: QC analysis & final dataset curation ────────────────────────────
+# ── Stage 06: QC analysis & final dataset curation ────────────────────────────
 # Final richer QC (assembly size/contigs/N50/completeness/contamination/
 # species) + attrition funnel + curated exports. Runs AFTER filter_qc,
 # kleborate, and clonal_groups — it does not gate any other stage.
@@ -117,13 +86,7 @@ QC_ANALYSIS_PASS_FILE="${QC_ANALYSIS_DIR}/qc_passed_accessions.txt"
 # process these accessions once qc_analysis has run (see those stage scripts).
 # The dereplicate stage later replaces this file with the representatives.
 
-# ── Stage 12: IQ-TREE (ML tree from Panaroo's core gene alignment) ───────────
-IQTREE_DIR="${RESULTS_DIR}/iqtree"
-IQTREE_MODEL="GTR+G"
-IQTREE_BOOTSTRAP=false           # true = ultrafast bootstrap (-B), false = none
-IQTREE_BOOTSTRAP_REPLICATES=1000
-
-# ── Stage 13: dereplicate (Assembly-dereplicator, Mash-based) ────────────────
+# ── Stage 07: dereplicate (Assembly-dereplicator, Mash-based) ────────────────
 # Keeps one representative genome per cluster of near-identical assemblies.
 # Runs after qc_analysis and before mob_recon / amrfinder / abricate / bakta.
 # Input genomes (first that applies):
@@ -140,9 +103,46 @@ DEREP_DIR="${RESULTS_DIR}/dereplicate"
 DEREP_OUT="${DEREP_DIR}/representatives"                   # representative <acc>.fna files
 DEREP_LIST="${DEREP_DIR}/dereplicated_accessions.txt"      # one accession per line
 
-# ── Stage 14: abricate (VFDB virulence screen of the representative genomes) ─
+# ── Stage 08: mob_recon ──────────────────────────────────────────────────────
+MOB_DIR="${RESULTS_DIR}/mob_recon"
+
+# ── Stage 09: AMRFinderPlus ──────────────────────────────────────────────────
+AMR_DIR="${RESULTS_DIR}/amrfinder"
+AMR_ORGANISM="Klebsiella_pneumoniae"
+AMR_DB="${PROJECT_DIR}/Databases/amrfinderplus-db/latest" # path to a pre-downloaded DB (e.g. Databases/amrfinderplus-db);
+# leave empty to let amrfinder use/update its own default DB
+#AMR_DB=""
+AMR_UPDATE_DB=true         # ignored when AMR_DB is set
+
+# ── Stage 10: abricate (VFDB virulence screen of the representative genomes) ─
 # Reads the same accession list as mob_recon / amrfinder / bakta, i.e. the
 # representatives once dereplicate has run (every genome, with a warning, if
 # no list exists yet). Install the database once:  abricate-get_db --db vfdb
 # The combined hits file is the VFDB_FILE input of plasmid_replicon_analysis.R.
 ABRICATE_DIR="${ABRICATE_DIR:-${RESULTS_DIR}/abricate_vfdb_combined}"
+
+# ── Stage 11: Bakta ──────────────────────────────────────────────────────────
+BAKTA_DB="${PROJECT_DIR}/Databases/db"
+BAKTA_DIR="${RESULTS_DIR}/bakta"
+BAKTA_GENUS="Klebsiella"
+BAKTA_SPECIES="pneumoniae"
+BAKTA_GRAM="-"
+
+# ── Stage 12: Panaroo (pangenome, runs on Bakta's .gff3 outputs) ─────────────
+PANAROO_DIR="${RESULTS_DIR}/panaroo"
+PANAROO_CLEAN_MODE="strict"       # strict | moderate | sensitive
+PANAROO_CORE_THRESHOLD="0.98" # Core-genome sample threshold (default=0.95)
+
+# ── Stage 13: IQ-TREE (ML tree from Panaroo's core gene alignment) ───────────
+IQTREE_DIR="${RESULTS_DIR}/iqtree"
+IQTREE_MODEL="GTR+G"
+IQTREE_BOOTSTRAP=false           # true = ultrafast bootstrap (-B), false = none
+IQTREE_BOOTSTRAP_REPLICATES=1000
+
+# ── Stage 14: eggNOG-mapper (runs on Panaroo's pangenome reference) ──────────
+EGGNOG_DB="${PROJECT_DIR}/eggnog_db"
+EGGNOG_INPUT_FA="${PANAROO_DIR}/pan_genome_reference.fa"   # Panaroo's output
+EGGNOG_DIR="${RESULTS_DIR}/eggnog"
+EGGNOG_PREFIX="kp"
+EGGNOG_ITYPE="CDS"
+EGGNOG_TRANS_TABLE=11
