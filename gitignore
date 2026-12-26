@@ -1,0 +1,19 @@
+# Pipeline outputs, logs and large inputs (archive data on Zenodo, not in the repo)
+Results/
+logs/
+Databases/
+eggnog_db/
+ncbi_temp/
+Assembly-dereplicator/
+Data/Test_assemblies/
+Data/*.zip
+*.fna
+*.zip
+
+# Editor / system files
+.DS_Store
+__pycache__/
+.Rhistory
+.RData
+.Rproj.user/
+*.swp

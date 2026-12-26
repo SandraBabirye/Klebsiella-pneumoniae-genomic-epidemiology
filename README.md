@@ -51,6 +51,28 @@ Use another config with `--config configs/run2.sh`. On clusters with environment
 Inputs, outputs and re-run rules for each stage are documented at the top of its
 `scripts/NN_*.sh` and in `config.sh`.
 
+## Tools and databases
+
+Several tools need a database before first use. Install the tool, then follow the instructions in
+its own repository, which stay current as versions change. Download commands are in the
+Databases section under Setup.
+
+| Tool | Used in | Database needed? | Repository |
+|------|---------|------------------|------------|
+| NCBI Datasets | `download` | No | [ncbi/datasets](https://github.com/ncbi/datasets) |
+| CheckM2 | `checkm` | Yes: `checkm2 database --download` | [chklovski/CheckM2](https://github.com/chklovski/CheckM2) |
+| Kleborate | `kleborate` | No separate download (ships with the package) | [klebgenomics/Kleborate](https://github.com/klebgenomics/Kleborate) |
+| Assembly-dereplicator, Mash | `dereplicate` | No | [rrwick/Assembly-dereplicator](https://github.com/rrwick/Assembly-dereplicator), [marbl/Mash](https://github.com/marbl/Mash) |
+| MOB-suite | `mob_recon` | Yes: fetched on first run (`mob_init`) | [phac-nml/mob-suite](https://github.com/phac-nml/mob-suite) |
+| AMRFinderPlus | `amrfinder` | Yes: `amrfinder_update` | [ncbi/amr](https://github.com/ncbi/amr) |
+| ABRicate | `abricate` | Yes: `abricate-get_db --db vfdb` | [tseemann/abricate](https://github.com/tseemann/abricate) |
+| Bakta | `bakta` | Yes: `bakta_db download` | [oschwengers/bakta](https://github.com/oschwengers/bakta) |
+| Panaroo | `panaroo` | No | [gtonkinhill/panaroo](https://github.com/gtonkinhill/panaroo) |
+| IQ-TREE 2 | `iqtree` | No | [iqtree/iqtree2](https://github.com/iqtree/iqtree2) |
+| eggNOG-mapper | `eggnog` | Yes: `download_eggnog_data.py` | [eggnogdb/eggnog-mapper](https://github.com/eggnogdb/eggnog-mapper) |
+| fastBAPS | `fastbaps.R` | No | [gtonkinhill/fastbaps](https://github.com/gtonkinhill/fastbaps) |
+| ggtree, ggtreeExtra | `ggtree_visualization.R` | No | [YuLab-SMU/ggtree](https://github.com/YuLab-SMU/ggtree), [YuLab-SMU/ggtreeExtra](https://github.com/YuLab-SMU/ggtreeExtra) |
+
 ## Setup
 
 **Requirements:** Bash ≥ 4, Conda/Mamba, and `python3` + `pandas`. One Conda environment per tool;
@@ -235,7 +257,6 @@ install.packages(c("ape","dplyr","readr","tidyr","tibble","forcats","ggplot2","g
 BiocManager::install(c("ggtree","ggtreeExtra"))
 ```
 </details>
-
 ## Citing the tools
 
 Please cite CheckM2, Bakta, Kleborate, MOB-suite, AMRFinderPlus, ABRicate (and VFDB), eggNOG-mapper,

@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this pipeline or its analysis scripts, please cite it as below."
+title: "Klebsiella pneumoniae genomic epidemiology: pipeline and analysis scripts"
+type: software
+authors:
+  - family-names: Babirye
+    given-names: Sandra
+repository-code: "https://github.com/SandraBabirye/Klebsiella-pneumoniae-genomic-epidemiology"
+license: MIT
+version: 1.0.0
+date-released: 2026-12-27
+keywords:
+  - Klebsiella pneumoniae
+  - genomic epidemiology
+  - antimicrobial resistance
+  - plasmids
+  - Africa
