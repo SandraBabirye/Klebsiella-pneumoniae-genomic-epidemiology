@@ -16,8 +16,8 @@ stage (functional annotation of the pangenome reference) is not drawn. Vector ve
 ## Quick start
 
 ```bash
-git clone git@github.com:SandraBabirye/Klebsiella-pneumoniae-Pipeline.git
-cd Klebsiella-pneumoniae-Pipeline
+git clone git@github.com:SandraBabirye/Klebsiella-pneumoniae-genomic-epidemiology.git
+cd Klebsiella-pneumoniae-genomic-epidemiology
 
 nano config.sh                                  # paths, thresholds, threads, env names
 bash run_pipeline.sh --stage checkm             # one stage
@@ -156,7 +156,7 @@ Use `afterany` instead of `afterok` to proceed even if a few genomes failed.
 ## Repository layout
 
 ```
-Klebsiella-pneumoniae-Pipeline/
+Klebsiella-pneumoniae-genomic-epidemiology/
 ├── config.sh                 # all defaults
 ├── run_pipeline.sh           # driver: --stage / --config / --list
 ├── export_envs.sh            # export conda envs to Conda_env/*.yml
@@ -189,7 +189,7 @@ Everything is written under `RESULTS_DIR` (default `Results/`).
 | `kleborate` | `kleborate/klebsiella_pneumo_complex_output.txt` |
 | `clonal_groups` | `clonal_groups/cg_assignments.tsv`, `cg_summary.tsv` |
 | `qc_analysis` | `qc_analysis/metadata_qc_passed.tsv`, `kleborate_qc_passed.tsv`, `qc_passed_accessions.txt` (QC-passed list), attrition and species plots |
-| `dereplicate` | `dereplicate/representatives/`, `dereplicated_accessions.txt`, `dereplication_summary.txt`; rewrites `qc_analysis/qc_passed_accessions.txt` to the representatives and keeps the full list as `qc_passed_accessions.pre_dereplication.txt` |
+| `dereplicate` | `dereplicate/representatives/`, `dereplicated_accessions.txt`; the accessions are also written to `qc_analysis/qc_passed_accessions.txt`, which the stages below read |
 | `mob_recon` | `mob_recon/` with a merged `summary/` |
 | `amrfinder` | `amrfinder/all_amrfinder_results.tsv` |
 | `abricate` | `abricate_vfdb_combined/vfdb_hits.tsv`, `vfdb_presence_absence.tsv`, `assemblies.fofn` |
@@ -234,6 +234,8 @@ remotes::install_github("gtonkinhill/fastbaps")
 install.packages(c("ape","dplyr","readr","tidyr","tibble","forcats","ggplot2","ggnewscale","magick","BiocManager"))
 BiocManager::install(c("ggtree","ggtreeExtra"))
 ```
+</details>
+
 
 ## Citing the tools
 
