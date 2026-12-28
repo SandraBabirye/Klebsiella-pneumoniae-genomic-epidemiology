@@ -19,7 +19,7 @@ from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 # CONFIG -- edit these for your own run
 # ============================================================================
 # These are defaults. Override at run time with command-line arguments, e.g.:
-#   python kleborate_analysis2.py --kleborate path/to/kleborate.tsv --metadata path/to/metadata.tsv --output-dir results/
+#   python kleborate_analysis.py --kleborate path/to/kleborate.tsv --metadata path/to/metadata.tsv --output-dir results/
 KLEBORATE_TSV = "kleborate_qc_passed.tsv"
 METADATA_TSV = "metadata_qc_passed.tsv"
 OUTPUT_DIR = "Kleborate_Overview3"
@@ -966,42 +966,39 @@ def locus_legend(fig, color_map, anchor_xy, title, ncol):
 def order_sts_by_clonal_group(df, st_order):
     """Reorder st_order (as produced by add_st_groups) so that STs sharing
     the same clonal group (per the metadata-derived "clonal_group" column
-    set by assign_clonal_group()) sit on adjacent rows -- e.g. ST23/ST57/
-    ST260 all under CG23 -- exactly like the row grouping in the reference
-    figure.
+    set by assign_clonal_group()) sit on adjacent rows -- e.g. ST11/ST258/
+    ST340 all under CG258.
 
-    CGs are ordered by their total genome count (descending); within a CG,
-    member STs are ordered by their own genome count (descending). Any ST
-    with no clonal_group assignment in the data falls into a single shared
-    "Unassigned" bucket (mirrors assign_clonal_group()'s fallback) rather
-    than getting its own named row.
+    CGs are ordered by the number of genomes in their displayed rows
+    (descending); within a CG, member STs are ordered by their own genome
+    count (descending). STs with no clonal_group assignment share a single
+    "Unassigned" bucket.
 
-    The "Other" bucket (STs below MIN_GENOMES_PER_ST, pooled by
-    add_st_groups) is DROPPED here entirely -- it never gets its own row in
-    the heatmap. Only STs/CGs with >= MIN_GENOMES_PER_ST genomes are shown.
+    RECONCILIATION -- every genome in the dataset is accounted for exactly
+    once. STs below MIN_GENOMES_PER_ST are pooled by add_st_groups() into a
+    final "Other" row, which is KEPT here as its own row/span, and the
+    (n=, %) shown for each CG is the number of genomes in the ST rows
+    actually drawn for that CG. So:
 
-    IMPORTANT -- the (n=, %) shown for each CG is the FULL, unfiltered
-    genome count for that clonal group across the WHOLE dataset (read from
-    df["clonal_group"], set by assign_clonal_group()), not just the sum of
-    the member STs that happen to clear MIN_GENOMES_PER_ST and get their
-    own row here. E.g. if CG258 = ST11 + ST258 + ST340, and only ST11/ST258
-    are frequent enough to be shown as rows, the bracket still reports
-    CG258's TRUE total (ST11 + ST258 + ST340 genomes), matching
-    report_clonal_group_summary()'s unfiltered numbers -- requires
-    assign_clonal_group(df) to have been run before this.
+        sum(n over all CG spans) + n(Other row) == len(df)
+        sum over rows of (genomes carrying gene g) == column total of g
+
+    (The true, unfiltered size of every clonal group, including member STs
+    too small to be drawn, is reported separately by
+    report_clonal_group_summary().)
 
     Returns
     -------
     new_st_order : list[str]
-        st_order, reordered so CG members are contiguous, with "Other" removed.
+        st_order, reordered so CG members are contiguous, "Other" last.
     cg_spans : list[tuple[str, int, int, int]]
-        (cg_label, start_row_index, end_row_index, genome_count) for each
-        CG, indices referring to positions in new_st_order, count being the
-        CG's TRUE total genome count (unfiltered) -- used to draw the
-        grouping brackets + "(n=, %)" annotation alongside the heatmap.
+        (label, start_row_index, end_row_index, genome_count) per CG, plus
+        a final ("Other STs", i, i, n) span for the pooled row. Counts are
+        genomes in the displayed rows, so they sum to len(df).
     """
     real_sts = [st for st in st_order if st != "Other"]
-    counts = df[COL_ST].value_counts()  # per-ST row counts, just for ordering members within a CG
+    has_other = "Other" in st_order
+    row_n = df["ST_group"].value_counts()   # genomes per DISPLAYED row (incl. "Other")
 
     # Per-ST clonal group, read straight from the data (each genome already
     # carries its own "clonal_group" from assign_clonal_group()). STs with
@@ -1009,22 +1006,51 @@ def order_sts_by_clonal_group(df, st_order):
     st_to_cg = df.groupby(COL_ST)["clonal_group"].first().to_dict()
     cg_of = {st: st_to_cg.get(st, "Unassigned") for st in real_sts}
 
-    # Full/unfiltered count per CG (or "Unassigned") -- every genome in
-    # the WHOLE dataset whose ST maps to this CG, regardless of whether all
-    # of that CG's member STs individually clear MIN_GENOMES_PER_ST.
-    cg_total = {cg: int((df["clonal_group"] == cg).sum()) for cg in set(cg_of.values())}
-
-    cgs_sorted = sorted(set(cg_of.values()), key=lambda cg: -cg_total[cg])
+    # Genomes shown for each CG = sum of its displayed member-ST rows.
+    cg_shown = {cg: int(sum(row_n.get(st, 0) for st in real_sts if cg_of[st] == cg))
+                for cg in set(cg_of.values())}
+    cgs_sorted = sorted(set(cg_of.values()), key=lambda cg: -cg_shown[cg])
 
     new_order, cg_spans = [], []
     for cg in cgs_sorted:
         members = sorted((st for st in real_sts if cg_of[st] == cg),
-                          key=lambda st: -counts.get(st, 0))
+                          key=lambda st: -row_n.get(st, 0))
         start = len(new_order)
         new_order.extend(members)
-        cg_spans.append((cg, start, len(new_order) - 1, cg_total[cg]))
+        cg_spans.append((cg, start, len(new_order) - 1, cg_shown[cg]))
+
+    if has_other:
+        new_order.append("Other")
+        cg_spans.append(("Other STs", len(new_order) - 1, len(new_order) - 1,
+                         int(row_n.get("Other", 0))))
 
     return new_order, cg_spans
+
+
+def reconcile_genotype_counts(df, st_order, cg_spans, gene_specs):
+    """Verify -- and print -- that the numbers drawn on the genotype heatmap
+    add up to the whole dataset. Raises AssertionError on any mismatch so a
+    reconciliation problem can never reach a figure silently.
+
+    gene_specs: list of (prefix, [labels]) e.g. [("vir", [...]), ("amr", [...])]
+    """
+    n_total = len(df)
+    n_rows_total = int(sum((df["ST_group"] == st).sum() for st in st_order))
+    n_cg_total = int(sum(c for *_, c in cg_spans))
+    print("\n  [genotype heatmap] reconciliation")
+    print(f"    genomes in dataset               : {n_total}")
+    print(f"    sum of heatmap-row genome counts : {n_rows_total}")
+    print(f"    sum of CG/Other (n=) labels      : {n_cg_total}")
+    assert n_rows_total == n_total, "heatmap rows do not cover every genome"
+    assert n_cg_total == n_total, "CG (n=) labels do not sum to the dataset"
+
+    for prefix, labels in gene_specs:
+        for label in labels:
+            col = f"{prefix}__{label}"
+            total = int(df[col].sum())
+            by_row = int(sum(df.loc[df["ST_group"] == st, col].sum() for st in st_order))
+            assert by_row == total, f"{col}: row sum {by_row} != column total {total}"
+    print("    per-gene column totals           : == sum of the rows shown (all genes)")
 
 
 def draw_st_and_cg_labels(ax, st_order, cg_spans, n_rows, total_genomes):
@@ -1051,11 +1077,13 @@ def draw_st_and_cg_labels(ax, st_order, cg_spans, n_rows, total_genomes):
         ax.text(0.97, i, st, ha="right", va="center", fontsize=10.5, fontweight="bold")
 
     # CG brackets + "(n=, %)" labels, sitting just to the left of the ST names.
-    # ("Other" never reaches this function -- order_sts_by_clonal_group()
-    # drops it before the heatmap is drawn -- so every span here is a real
-    # CG or the shared "Unassigned" bucket.)
-    x_line = 0.80
-    tick = 0.10
+    # (The pooled "Other" row arrives as its own single-row span, so the
+    # (n=, %) labels together cover every genome in the dataset.)
+    # Bracket sits to the LEFT of the longest ST label (e.g. "ST17-1LV"), so it
+    # can never cut through a label. ~0.022 axis-widths per character at this font.
+    max_len = max((len(str(s)) for s in st_order), default=6)
+    x_line = min(0.80, 0.97 - 0.022 * max_len - 0.045)
+    tick = 0.08
     for label, start, end, count in cg_spans:
         pct = 100 * count / total_genomes if total_genomes else 0
         text = f"{label}  (n={count}, {pct:.1f}%)"
@@ -1073,7 +1101,11 @@ def draw_st_and_cg_labels(ax, st_order, cg_spans, n_rows, total_genomes):
                 fontsize=11, fontweight="bold", clip_on=False)
 
 
-def plot_genotype_heatmap(df, st_order):
+def plot_genotype_heatmap(df, st_order, show_legends=True):
+    """show_legends=True (default): Region / Pathotype legends, the two colourbars with
+    captions, and the N / reconciliation footnote are drawn under the heatmap.
+    Set show_legends=False to draw the heatmap only (e.g. to add a combined legend
+    separately)."""
     # Re-order rows so STs belonging to the same clonal group are adjacent,
     # and get the (label, start, end) spans needed to draw grouping brackets
     # alongside the ST labels -- e.g. "CG23" bracketing ST23/ST57/ST260 rows.
@@ -1086,9 +1118,9 @@ def plot_genotype_heatmap(df, st_order):
     legend_gap_in = 0.35
     row1_in = 1.35
     # Legend row: region / pathotype / colourbars
-    bottom_margin_in = 0.2
+    bottom_margin_in = 1.0 if show_legends else 0.1   # room for footnote under the legends
 
-    legend_block_in = row1_in
+    legend_block_in = row1_in if show_legends else 0.0
     fig_h = top_margin_in + heatmap_in + legend_gap_in + legend_block_in + bottom_margin_in
     fig = plt.figure(figsize=(20, fig_h))
 
@@ -1097,7 +1129,7 @@ def plot_genotype_heatmap(df, st_order):
     y_row0 = y_heatmap_bottom - legend_gap_in / fig_h           # top of legend row
 
     # Heatmap block: region | pathotype | virulence genes | AMR genes
-    cg_margin = 0.19  # left margin reserved for CG brackets + "(n=, %)" labels
+    cg_margin = 0.215  # left margin reserved for CG brackets + "(n=, %)" labels
     gs = GridSpec(
         2, 4, width_ratios=[1.8, 1.8, len(VIR_COLS), len(AMR_COLS)],
         height_ratios=[n_rows, 0.5], hspace=0.02, wspace=0.07,
@@ -1127,6 +1159,10 @@ def plot_genotype_heatmap(df, st_order):
     heatmap(ax_vir, df, st_order, list(VIR_COLS.keys()), "vir", blue_cmap, vir_totals)
     heatmap(ax_amr, df, st_order, list(AMR_COLS.keys()), "amr", red_cmap, amr_totals)
 
+    # Reconcile everything drawn against the dataset (raises on mismatch).
+    reconcile_genotype_counts(df, st_order, cg_spans,
+                              [("vir", list(VIR_COLS.keys())), ("amr", list(AMR_COLS.keys()))])
+
     # Bold outline around the virulence and AMR gene panels so each block is
     # easy to tell apart from the other and from the region/pathotype columns.
     for _panel in (ax_vir, ax_amr):
@@ -1146,41 +1182,56 @@ def plot_genotype_heatmap(df, st_order):
             ax_tot.text(j, 0.95, str(n), ha="right", va="top", fontsize=14,
                         rotation=45, rotation_mode="anchor")  # per-gene totals (numbers below)
 
-    # ---- legend block (single row) ----
-    # region (wrapped into columns) / virulence colourbar (moved up here --
-    # there's room beside the region legend now that the K/O locus row-2
-    # legends are gone) / pathotype / host / AMR colourbar
-    region_handles = [mpatches.Patch(color=c, label=r) for r, c in REGION_COLORS.items()]
-    path_handles = [mpatches.Patch(color=c, label=p) for p, c in PATHOTYPE_COLORS.items()]
+    if show_legends:
+        # ---- legend block (single row) ----
+        # region (wrapped into columns) / virulence colourbar (moved up here --
+        # there's room beside the region legend now that the K/O locus row-2
+        # legends are gone) / pathotype / host / AMR colourbar
+        region_handles = [mpatches.Patch(color=c, label=r) for r, c in REGION_COLORS.items()]
+        path_handles = [mpatches.Patch(color=c, label=p) for p, c in PATHOTYPE_COLORS.items()]
 
-    leg_region = fig.legend(handles=region_handles, title="Region", loc="upper left",
-               bbox_to_anchor=(0.02, y_row0), ncol=3,
-               fontsize=13, title_fontsize=16, frameon=False, columnspacing=1.2)
-    leg_path = fig.legend(handles=path_handles, title="Pathotype", loc="upper left",
-               bbox_to_anchor=(0.34, y_row0), ncol=1, fontsize=12, title_fontsize=16,
-               frameon=False, labelspacing=0.3, handletextpad=0.5)  # single column: 5 pathotypes
-    # Bold every legend title so they match the colourbar captions
-    for _lg in (leg_region, leg_path):
-        _lg.get_title().set_fontweight("bold")
+        leg_region = fig.legend(handles=region_handles, title="Region", loc="upper left",
+                   bbox_to_anchor=(0.02, y_row0), ncol=3,
+                   fontsize=13, title_fontsize=16, frameon=False, columnspacing=1.2)
+        leg_path = fig.legend(handles=path_handles, title="Pathotype", loc="upper left",
+                   bbox_to_anchor=(0.34, y_row0), ncol=1, fontsize=12, title_fontsize=16,
+                   frameon=False, labelspacing=0.3, handletextpad=0.5)  # single column: 5 pathotypes
+        # Bold every legend title so they match the colourbar captions
+        for _lg in (leg_region, leg_path):
+            _lg.get_title().set_fontweight("bold")
 
-    cbar_h = 0.022
-    caption_y = y_row0 - 0.20 * row1_in / fig_h
-    cbar_y0 = y_row0 - 0.55 * row1_in / fig_h
-    cbar_caption_fs = 16                 # match the legend-title size (was 10.5)
+        cbar_h = 0.022
+        caption_y = y_row0 - 0.20 * row1_in / fig_h
+        cbar_y0 = y_row0 - 0.55 * row1_in / fig_h
+        cbar_caption_fs = 16                 # match the legend-title size (was 10.5)
 
-    # virulence colourbar -- wider now, moved left to fill the freed space
-    vir_x0, vir_w = 0.50, 0.22   # was 0.52, 0.18
-    cbar_ax_v = fig.add_axes([vir_x0, cbar_y0, vir_w, cbar_h])
-    fig.colorbar(plt.cm.ScalarMappable(cmap=blue_cmap), cax=cbar_ax_v, orientation="horizontal")
-    fig.text(vir_x0, caption_y, "Virulence-gene prevalence",
-              fontsize=cbar_caption_fs, fontweight="bold", ha="left", va="bottom")
+        # virulence colourbar -- wider now, moved left to fill the freed space
+        vir_x0, vir_w = 0.50, 0.22   # was 0.52, 0.18
+        cbar_ax_v = fig.add_axes([vir_x0, cbar_y0, vir_w, cbar_h])
+        fig.colorbar(plt.cm.ScalarMappable(cmap=blue_cmap), cax=cbar_ax_v, orientation="horizontal")
+        fig.text(vir_x0, caption_y, "Virulence-gene prevalence",
+                  fontsize=cbar_caption_fs, fontweight="bold", ha="left", va="bottom")
 
-    # AMR colourbar, right of the row -- widened to match
-    amr_x0, amr_w = 0.76, 0.22   # was 0.78, 0.17
-    cbar_ax_r = fig.add_axes([amr_x0, cbar_y0, amr_w, cbar_h])
-    fig.colorbar(plt.cm.ScalarMappable(cmap=red_cmap), cax=cbar_ax_r, orientation="horizontal")
-    fig.text(amr_x0, caption_y, "AMR-gene prevalence",
-              fontsize=cbar_caption_fs, fontweight="bold", ha="left", va="bottom")
+        # AMR colourbar, right of the row -- widened to match
+        amr_x0, amr_w = 0.76, 0.22   # was 0.78, 0.17
+        cbar_ax_r = fig.add_axes([amr_x0, cbar_y0, amr_w, cbar_h])
+        fig.colorbar(plt.cm.ScalarMappable(cmap=red_cmap), cax=cbar_ax_r, orientation="horizontal")
+        fig.text(amr_x0, caption_y, "AMR-gene prevalence",
+                  fontsize=cbar_caption_fs, fontweight="bold", ha="left", va="bottom")
+        import textwrap
+        _note = (f"N = {len(df):,} genomes. Row labels give n (% of N) for the ST rows shown; "
+                 f"STs with <{MIN_GENOMES_PER_ST} genomes are pooled in 'Other', so the labels sum to N. "
+                 f"Numbers under the heatmaps are the genomes (of N) carrying each gene, "
+                 f"i.e. the column sum of the rows above.")
+        fig.text(0.02, 0.05 / fig_h, "\n".join(textwrap.wrap(_note, 170)),
+                 fontsize=11, ha="left", va="bottom", style="italic")
+    else:
+        # Legends, colourbars and the footnote are left off the figure (they are
+        # added separately in the manuscript); keep the note in the log instead.
+        print(f"\n  [genotype heatmap] N = {len(df):,} genomes. Row labels give n (% of N) for the ST rows "
+              f"shown; STs with <{MIN_GENOMES_PER_ST} genomes are pooled in 'Other', so the labels sum to N. "
+              f"Numbers under the heatmaps are genomes (of N) carrying each gene.")
+
 
     savefig(fig, "genotype_heatmap_summary.png")
 
@@ -1490,6 +1541,80 @@ def report_clonal_group_summary(df):
     summary.to_csv(path, sep="\t", index=False)
     print(f"\nSaved: {path}")
     return summary
+
+
+def save_st_clonal_group_counts(df):
+    """Write the ST <-> clonal-group count tables used for manuscript text
+    ("the major STs were ... and the major clonal groups were ...").
+
+    Files (CSV, in OUTPUT_DIR)
+    --------------------------
+    st_clonal_group_counts.csv      one row per ST: its clonal group, category
+                                    (MDR / hypervirulent / other), genome count,
+                                    % of all genomes, rank, and whether it gets
+                                    its own row in the genotype heatmap.
+    clonal_group_st_composition.csv one row per clonal group: TRUE total
+                                    (all member STs), % of genomes, number of
+                                    member STs, genomes in the heatmap rows,
+                                    and the member STs with their counts.
+
+    Both tables total to the dataset (checked below) and are printed to the
+    console / log file.
+    """
+    total = len(df)
+    n_cg_per_st = df.groupby(COL_ST)["clonal_group"].nunique()
+    if (n_cg_per_st > 1).any():
+        print("  WARNING: these STs map to more than one clonal group:",
+              n_cg_per_st[n_cg_per_st > 1].index.tolist())
+
+    def _cat(cg):
+        return ("MDR clonal group" if cg in MDR_CGS
+                else "Hypervirulent clonal group" if cg in HV_CGS
+                else "Other/unassigned")
+
+    st_n = df[COL_ST].value_counts()
+    shown = set(df.loc[df["ST_group"] != "Other", COL_ST].unique()) if "ST_group" in df.columns else set(st_n.index)
+    st_tbl = pd.DataFrame({
+        "ST": st_n.index,
+        "clonal_group": [df.loc[df[COL_ST] == st, "clonal_group"].iloc[0] for st in st_n.index],
+        "n_genomes": st_n.values,
+    })
+    st_tbl["pct_of_total"] = (st_tbl["n_genomes"] / total * 100).round(2)
+    st_tbl["category"] = st_tbl["clonal_group"].map(_cat)
+    st_tbl["rank"] = range(1, len(st_tbl) + 1)
+    st_tbl["own_row_in_heatmap"] = st_tbl["ST"].isin(shown)
+    assert int(st_tbl["n_genomes"].sum()) == total, "ST counts do not sum to the dataset"
+
+    rows = []
+    for cg, sub in st_tbl.groupby("clonal_group"):
+        sub = sub.sort_values("n_genomes", ascending=False)
+        rows.append({
+            "clonal_group": cg,
+            "category": _cat(cg),
+            "n_genomes": int(sub["n_genomes"].sum()),
+            "pct_of_total": round(sub["n_genomes"].sum() / total * 100, 2),
+            "n_STs": len(sub),
+            "n_genomes_in_heatmap_rows": int(sub.loc[sub["own_row_in_heatmap"], "n_genomes"].sum()),
+            "member_STs": "; ".join(f"{r.ST} (n={r.n_genomes})" for r in sub.itertuples()),
+        })
+    cg_tbl = (pd.DataFrame(rows).sort_values("n_genomes", ascending=False)
+                .reset_index(drop=True))
+    cg_tbl.insert(0, "rank", range(1, len(cg_tbl) + 1))
+    assert int(cg_tbl["n_genomes"].sum()) == total, "CG counts do not sum to the dataset"
+
+    p1 = os.path.join(OUTPUT_DIR, "st_clonal_group_counts.csv")
+    p2 = os.path.join(OUTPUT_DIR, "clonal_group_st_composition.csv")
+    st_tbl.to_csv(p1, index=False)
+    cg_tbl.to_csv(p2, index=False)
+
+    print(f"\n=== Top 15 STs (of {len(st_tbl)}; N={total}) ===")
+    print(st_tbl.head(15)[["rank", "ST", "clonal_group", "n_genomes", "pct_of_total"]].to_string(index=False))
+    print(f"\n=== Top 15 clonal groups / unassigned STs (of {len(cg_tbl)}; N={total}) ===")
+    _show = cg_tbl.head(15)[["rank", "clonal_group", "n_genomes", "pct_of_total", "n_STs", "member_STs"]].copy()
+    _show["member_STs"] = _show["member_STs"].str.slice(0, 70) + _show["member_STs"].str.len().gt(70).map({True: " ...", False: ""})
+    print(_show.to_string(index=False))   # full member list is in the CSV
+    print(f"\nSaved: {p1}\nSaved: {p2}")
+    return st_tbl, cg_tbl
 
 
 # ============================================================================
@@ -6832,239 +6957,6 @@ def plot_africa_kl_o_pie_map(
 # MAIN
 # ============================================================================
 # ============================================================================
-# AMR-GENE PREVALENCE HEATMAP BY CLONAL GROUP
-# ----------------------------------------------------------------------------
-# Rows    = acquired AMR genes, grouped (and divided by thin lines) by drug class
-# Columns = clonal groups: MDR clones | other STs | hypervirulent clones
-# Colour  = % of genomes in that clonal group carrying the gene
-# Genes come from Kleborate's per-class "*_acquired" columns, so the drug
-# class of a gene is the class of the column it was reported in.
-# ============================================================================
-AMR_GENE_CLASS_COLUMNS = {
-    # Kleborate column      -> drug class label
-    "AGly_acquired":          "Aminoglycoside",
-    "Bla_Carb_acquired":      "Carbapenem",
-    "Tmt_acquired":           "Diaminopyrimidine",
-    "Flq_acquired":           "Fluoroquinolone",
-    "MLS_acquired":           "Macrolide",
-    "Bla_acquired":           "Penicillin beta-lactam",
-    "Bla_inhR_acquired":      "Penicillin beta-lactam",
-    "Phe_acquired":           "Phenicol",
-    "Fcyn_acquired":          "Phosphonic acid",
-    "Rif_acquired":           "Rifamycin",
-    "Sul_acquired":           "Sulfonamide",
-    "Tet_acquired":           "Tetracycline",
-    "Bla_ESBL_acquired":      "Third-generation cephalosporin",
-    "Bla_ESBL_inhR_acquired": "Third-generation cephalosporin",
-    "Col_acquired":           "Other",
-    "Gly_acquired":           "Other",
-}
-
-# Row/legend order and colours (top -> bottom, as in the reference figure)
-AMR_CLASS_ORDER = [
-    "Aminoglycoside", "Carbapenem", "Diaminopyrimidine", "Fluoroquinolone",
-    "Macrolide", "Penicillin beta-lactam", "Phenicol", "Phosphonic acid",
-    "Rifamycin", "Sulfonamide", "Tetracycline",
-    "Third-generation cephalosporin", "Other",
-]
-AMR_CLASS_COLORS = {
-    "Aminoglycoside":                 "#4c78b0",
-    "Carbapenem":                     "#d62728",
-    "Diaminopyrimidine":              "#59a14f",
-    "Fluoroquinolone":                "#8e5ea2",
-    "Macrolide":                      "#f28e2b",
-    "Penicillin beta-lactam":         "#edc948",
-    "Phenicol":                       "#9c6b3c",
-    "Phosphonic acid":                "#e377c2",
-    "Rifamycin":                      "#8c8c8c",
-    "Sulfonamide":                    "#17becf",
-    "Tetracycline":                   "#8fd0c4",
-    "Third-generation cephalosporin": "#b07cc6",
-    "Other":                          "#999999",
-}
-
-# Genes forced into a different class than their Kleborate column says
-# (lower-case, apostrophes as '). Edit freely. These mirror the reference
-# figure, where the aac(6')/aph(3') genes sit in the "Other" block.
-AMR_GENE_CLASS_OVERRIDE = {
-    "aac(6')-ib": "Other", "aac(6')-ib'": "Other", "aac(6')-ib-cr": "Other",
-    "aph(3')-ia": "Other", "aph(3')-vi": "Other", "aph(3')-vib": "Other",
-}
-
-_AMR_SEP_RE = re.compile(r"[;,]")
-_AMR_TRUNC_RE = re.compile(r"-\d+(?:\.\d+)?%(?:,\d+(?:\.\d+)?%)?$")
-
-
-def _clean_amr_gene(token):
-    """Tidy one Kleborate gene call: drop quality marks (* ^ ?), '-NN%'
-    truncation suffixes and stray whitespace; normalise backticks."""
-    g = str(token).strip().replace("`", "'").replace("\u2019", "'")
-    g = re.sub(r"[\*\^\?]+$", "", g).strip()
-    g = _AMR_TRUNC_RE.sub("", g).strip()
-    return g
-
-
-def _amr_gene_long_table(df):
-    """One row per (genome, gene) with the gene's drug class."""
-    rows_idx, genes, classes = [], [], []
-    for col, cls in AMR_GENE_CLASS_COLUMNS.items():
-        if col not in df.columns:
-            continue
-        for idx, cell in df[col].items():
-            s = "" if pd.isna(cell) else str(cell).strip()
-            if s in ("", "-", "nan"):
-                continue
-            for tok in _AMR_SEP_RE.split(s):
-                g = _clean_amr_gene(tok)
-                if g and g != "-":
-                    rows_idx.append(idx)
-                    genes.append(g)
-                    classes.append(AMR_GENE_CLASS_OVERRIDE.get(g.lower(), cls))
-    out = pd.DataFrame({"genome": rows_idx, "gene": genes, "drug_class": classes})
-    return out.drop_duplicates()
-
-
-def _heatmap_group_labels(df):
-    """Clonal-group label per genome: its CG, or its own ST when the genome
-    has no curated clonal group (e.g. 'ST39')."""
-    def lab(row):
-        cg = row.get("clonal_group", "Unassigned")
-        if cg not in ("Unassigned", "", None) and not pd.isna(cg):
-            return cg
-        st = str(row.get(COL_ST, "")).strip()
-        if st in ("", "nan", "0", "-"):
-            return None
-        return st if st.upper().startswith("ST") else f"ST{st}"
-    return df.apply(lab, axis=1)
-
-
-def plot_amr_gene_heatmap_by_clonal_group(
-        df, min_genomes=None, min_prev=10.0,
-        filename="amr_gene_heatmap_by_clonal_group.png",
-        gene_fontsize=6.5, col_fontsize=7.5):
-    """
-    Heatmap of acquired AMR-gene prevalence within each clonal group.
-
-    min_genomes  clonal groups with fewer genomes are dropped (default
-                 MIN_GENOMES_PER_ST)
-    min_prev     a gene is shown only if it reaches this % in at least one
-                 shown clonal group
-    Column order: MDR clones (MDR_CGS, largest first) | other STs / CGs
-    (largest first) | hypervirulent clones (HV_CGS). Brackets above the
-    heatmap label the MDR and hv blocks.
-    """
-    if min_genomes is None:
-        min_genomes = MIN_GENOMES_PER_ST
-    if not any(c in df.columns for c in AMR_GENE_CLASS_COLUMNS):
-        print("  [amr heatmap] no Kleborate *_acquired columns; skipping")
-        return
-
-    work = df.copy()
-    work["_grp"] = _heatmap_group_labels(work)
-    work = work[work["_grp"].notna()]
-    sizes = work["_grp"].value_counts()
-    sizes = sizes[sizes >= min_genomes]
-    if sizes.empty:
-        print("  [amr heatmap] no clonal groups reach min_genomes; skipping")
-        return
-
-    def ordered(names):
-        return [g for g in sizes.index if g in names]
-    mdr = ordered(set(MDR_CGS))
-    hv = ordered(set(HV_CGS))
-    other = [g for g in sizes.index if g not in set(mdr) | set(hv)]
-    groups = mdr + other + hv
-
-    long = _amr_gene_long_table(work)
-    long["grp"] = work.loc[long["genome"], "_grp"].values
-    long = long[long["grp"].isin(groups)]
-    if long.empty:
-        print("  [amr heatmap] no AMR genes found; skipping")
-        return
-
-    counts = long.groupby(["gene", "grp"]).size().unstack(fill_value=0)
-    counts = counts.reindex(columns=groups, fill_value=0)
-    prev = counts.div(sizes.reindex(groups).values, axis=1) * 100
-    prev = prev[prev.max(axis=1) >= min_prev]
-    if prev.empty:
-        print(f"  [amr heatmap] no gene reaches {min_prev}%; skipping")
-        return
-
-    gene_class = (long.drop_duplicates("gene").set_index("gene")["drug_class"])
-    rows = []
-    for cls in AMR_CLASS_ORDER:
-        genes = sorted([g for g in prev.index if gene_class[g] == cls],
-                       key=str.lower)
-        rows += [(g, cls) for g in genes]
-    genes_ord = [g for g, _ in rows]
-    cls_ord = [c for _, c in rows]
-    mat = prev.loc[genes_ord, groups].values
-
-    n_r, n_c = mat.shape
-    fig_w = max(9.0, 0.30 * n_c + 5.5)
-    fig_h = max(7.0, 0.145 * n_r + 2.6)
-    fig = plt.figure(figsize=(fig_w, fig_h))
-    gs = fig.add_gridspec(1, 3, width_ratios=[n_c, 0.35, 0.35], wspace=0.03,
-                          left=0.12, right=0.72, top=0.92, bottom=0.14)
-    ax = fig.add_subplot(gs[0, 0])
-    ax_cls = fig.add_subplot(gs[0, 1], sharey=ax)
-    ax_cb = fig.add_subplot(gs[0, 2])
-
-    im = ax.imshow(mat, cmap="Reds", vmin=0, vmax=100, aspect="auto",
-                   interpolation="nearest")
-    ax.set_yticks(range(n_r))
-    ax.set_yticklabels(genes_ord, fontsize=gene_fontsize, fontweight="bold")
-    ax.set_xticks(range(n_c))
-    ax.set_xticklabels(groups, rotation=90, fontsize=col_fontsize)
-    ax.tick_params(length=2, width=0.5)
-    for s in ax.spines.values():
-        s.set_visible(False)
-
-    # thin dividers between drug-class blocks
-    for i in range(1, n_r):
-        if cls_ord[i] != cls_ord[i - 1]:
-            ax.axhline(i - 0.5, color="#777777", linewidth=0.6)
-
-    # drug-class colour strip
-    strip = np.array([[mcolors.to_rgb(AMR_CLASS_COLORS[c])] for c in cls_ord])
-    ax_cls.imshow(strip, aspect="auto", interpolation="nearest")
-    ax_cls.set_xticks([])
-    ax_cls.tick_params(left=False, labelleft=False)
-    for s in ax_cls.spines.values():
-        s.set_visible(False)
-
-    # prevalence colourbar
-    cb = fig.colorbar(im, cax=ax_cb)
-    cb.set_label("Prevalence within clonal group (%)", fontsize=8,
-                 fontweight="bold", labelpad=6)
-    cb.ax.tick_params(labelsize=6)
-    cb.outline.set_visible(False)
-
-    # MDR / hv brackets above the columns
-    trans = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
-    def bracket(first, last, text):
-        ax.plot([first - 0.4, last + 0.4], [1.012, 1.012], color="black",
-                linewidth=0.9, transform=trans, clip_on=False)
-        ax.text((first + last) / 2, 1.02, text, transform=trans, ha="center",
-                va="bottom", fontsize=7.5, fontweight="bold")
-    if mdr:
-        bracket(0, len(mdr) - 1, "MDR clones")
-    if hv:
-        bracket(n_c - len(hv), n_c - 1, "hvKp clones")
-
-    # drug-class legend
-    present = [c for c in AMR_CLASS_ORDER if c in set(cls_ord)]
-    handles = [mpatches.Patch(color=AMR_CLASS_COLORS[c], label=c) for c in present]
-    fig.legend(handles=handles, title="Drug class", loc="center left",
-               bbox_to_anchor=(0.80, 0.5), fontsize=7, title_fontsize=8,
-               frameon=True)
-
-    savefig(fig, filename)
-    print(f"  [amr heatmap] {n_r} genes x {n_c} clonal groups "
-          f"(min_genomes={min_genomes}, min_prev={min_prev}%)")
-
-
-# ============================================================================
 # AEROBACTIN (iuc) LINEAGE HELPERS + convergent-genomes-per-ST bar plot
 # (copied from kleborate_analysisv3_edited.py)
 # ============================================================================
@@ -7211,6 +7103,33 @@ def parse_args():
     return parser.parse_args()
 
 
+class _Tee:
+    """Write everything to the terminal AND a log file."""
+    def __init__(self, stream, logfile):
+        self.stream, self.logfile = stream, logfile
+    def write(self, data):
+        self.stream.write(data)
+        self.logfile.write(data)
+    def flush(self):
+        self.stream.flush()
+        self.logfile.flush()
+    def __getattr__(self, name):          # isatty(), encoding, ...
+        return getattr(self.stream, name)
+
+
+def start_logging(output_dir, name="analysis_log.txt"):
+    """Mirror stdout + stderr into <output_dir>/<name> (overwritten each run)."""
+    import sys, datetime
+    path = os.path.join(output_dir, name)
+    logfile = open(path, "w", encoding="utf-8")
+    sys.stdout = _Tee(sys.__stdout__, logfile)
+    sys.stderr = _Tee(sys.__stderr__, logfile)
+    print(f"Log file: {path}")
+    print(f"Run started: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}")
+    print("Command: " + " ".join(sys.argv))
+    return logfile
+
+
 def main():
     global KLEBORATE_TSV, METADATA_TSV, OUTPUT_DIR, MIN_GENOMES_PER_ST, ASSEMBLY_DIR
 
@@ -7222,6 +7141,7 @@ def main():
     ASSEMBLY_DIR = args.assembly_dir or None  # treat "" / None alike: no filter
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    start_logging(OUTPUT_DIR)   # -> <output_dir>/analysis_log.txt
 
     df, st_order = prepare(load_data())
     df = assign_clonal_group(df)   # <- capture the return value
@@ -7240,6 +7160,7 @@ def main():
     # groups/STs above MIN_GENOMES_PER_ST as their own row; this report
     # shows every literature-defined CG regardless of size.
     cg_summary = report_clonal_group_summary(df)
+    save_st_clonal_group_counts(df)   # -> st_clonal_group_counts.csv + clonal_group_st_composition.csv
 
     # Manuscript summary stats: overall "any acquired AMR determinant"
     # prevalence + per-locus n (%) for every virulence gene cluster and
@@ -7285,7 +7206,6 @@ def main():
     plot_convergence_panel_a(df)              # -> convergence_lattice_panel_a.png
     plot_convergence_panel_b(df)              # -> convergence_lattice_panel_b.png
     plot_convergent_st_by_iuc(df)             # -> amr_convergent_ST_by_iuc.png
-    plot_amr_gene_heatmap_by_clonal_group(df) # -> amr_gene_heatmap_by_clonal_group.png
     plot_convergence_scatter(df)              # -> convergence_scatter.png
                                               #    + convergence_by_ST.tsv
 
