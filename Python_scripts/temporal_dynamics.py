@@ -3,41 +3,43 @@
 Temporal dynamics of AMR and virulence in Klebsiella pneumoniae
 =================================================================
 
-Generates the temporal AMR and virulence figures from a Kleborate + metadata table.
+Generates the virulence / geographic figures from a Kleborate + metadata table.
 
-  AMR panels
-    a) Raincloud plot: number of ARGs per genome, by period
-    b) Boxplot: Kleborate AMR/resistance score, by period
-    c) Streamgraph: prevalence of MDR STs vs hypervirulent STs over time
-    d) Line plot: % resistance per drug class over time
-    e) Dual heatmap: ARG prevalence (blue) + abundance-within-category (green)
+  Multi-panel composites (built from the individual panels below)
+    PANEL_virulence_composite.png   PANEL_geo_composite.png
 
-  Virulence panels
-    a) Grouped bar: carriage rate of virulence gene clusters, by period
-    b) Stacked bar: distribution of siderophore-system counts per isolate
-    c) Heatmap: mean virulence score per ST (top 24 STs) x period
-    d) Stacked bar: ST prevalence (top 24 STs) by period
+  Virulence (by period)
+    vir_a_gene_cluster_carriage[_CI].png   gene-cluster carriage (plain / Wilson CI)
+    vir_b_siderophore_count_distribution.png
+    vir_c_st_virulence_score_heatmap.png   mean virulence score, top-30 STs x period
+    vir_d_st_prevalence_stacked.png        ST prevalence, top-24 STs x period
+    vir_country_*.png / vir_region_*.png   aerobactin, rmpADC, virulence score trends
+    vir_within_st_*.png                    within-ST carriage trends
+    vir_regression_forest[_all_periods].png + virulence_adjusted_regression_*.tsv
+    counts_period_by_*.tsv                 sampling tables
+
+  Geographic
+    genomes_by_year_and_country.png/.tsv
+    geo_a..geo_e_*.png                     AMR score, ARG count, CG composition,
+                                           drug classes, ST x country carbapenemase
 
 Time periods (edit PERIOD_BINS / PERIOD_LABELS to change):
     Before 2010 | 2010-2019 | 2020 onwards
 
 Inputs (both required):
   1) A TSV combining Kleborate output + sample metadata (collection_year,
-     ST_clean, is_MDR_ST, is_HV_ST, amr__*, vir__*, amr_genotypes_core, ...).
-  2) A Kleborate hAMRonization AMR report (v3.2.0+). All drug-class calls
-     (panel d's line plot, panel e's gene categories) come only from this
-     file's CARD "Drug_class" field - there is no hand-maintained drug-class
-     mapping anywhere in this script. Rows from any non-CARD database, and
-     hits with no CARD class assigned ("-"), are dropped before plotting.
+     ST_clean, clonal_group, region, country, is_MDR_ST, is_HV_ST,
+     resistance_score, virulence_score, amr__*, vir__*, bioproject, ...).
+  2) A Kleborate hAMRonization AMR report (v3.2.0+). Only CARD-database hits
+     with a real Drug_class value are used (carbapenemase calls, geo panel e).
 
-Output: PNGs + summary_stats.txt written to OUT_DIR.
+Output: PNGs, TSVs and summary_stats.txt written to OUT_DIR.
 """
 
 import os
 import re
 import argparse
 import warnings
-from collections import Counter
 
 import numpy as np
 import pandas as pd
@@ -46,7 +48,6 @@ from matplotlib.patches import Rectangle
 from matplotlib import image as mpimg
 import matplotlib.colors as mcolors
 import seaborn as sns
-from scipy import stats
 
 warnings.filterwarnings("ignore")
 
@@ -106,14 +107,6 @@ FIXED_CLASS_COLORS = {
     "Carbapenem": "#E41A1C",  # red
 }
 
-
-ARG_PREVALENCE_CMAP = mcolors.LinearSegmentedColormap.from_list(
-    "arg_prevalence", ["#ffffff", "#2C5F8C"]   # white -> navy blue
-)
-ARG_ABUNDANCE_CMAP = mcolors.LinearSegmentedColormap.from_list(
-    "arg_abundance", ["#ffffff", "#A8724C"]    # white -> warm brown
-)
-
 # 13 distinguishable colours (no reds, which are reserved for Carbapenem) for the
 # non-Carbapenem CARD classes in panels d/e; assigned in label order.
 DISTINCT_CLASS_PALETTE = [
@@ -162,7 +155,6 @@ def assign_class_colors(labels, fixed=None):
 
 
 TOP_N_STS = 24          # for panels c/d in the virulence figure
-GENE_PREVALENCE_MIN = 5  # % - minimum prevalence in any one period to be shown in the ARG heatmap
 
 plt.rcParams.update({
     "figure.dpi": 150,
@@ -178,18 +170,6 @@ summary_lines = []
 def log(msg=""):
     print(msg)
     summary_lines.append(str(msg))
-
-
-def sig_stars(p):
-    if p < 0.0001:
-        return "****"
-    if p < 0.001:
-        return "***"
-    if p < 0.01:
-        return "**"
-    if p < 0.05:
-        return "*"
-    return "ns"
 
 
 # ----------------------------------------------------------------------
@@ -1172,7 +1152,7 @@ def fig_genomes_by_year_and_country(df, top_n=12):
 # ======================================================================
 # GEOGRAPHIC (SUB-REGION) + VIRULENCE-CI ADD-ON  for temporal_dynamics.py
 # ----------------------------------------------------------------------
-# Self-contained section reusing load_data(), parse_acquired_genes(), PERIOD_ORDER /
+# Self-contained section reusing load_data(), PERIOD_ORDER /
 # PERIOD_COLORS, OUT_DIR and log(). Colours are colourblind-safe: Okabe-Ito for small
 # categorical sets and Paul Tol 'muted' for larger ones. The 4-class geo panel is built from
 # Kleborate class booleans (amr__Carb / amr__ESBL / amr__Flq / amr__AGly), so this section
@@ -1182,7 +1162,7 @@ def fig_genomes_by_year_and_country(df, top_n=12):
 # ---- column constants (change here if your TSV names them differently) ----
 COUNTRY_COL = "country"      # free-text country; ":subregion" suffixes are trimmed
 REGION_COL  = "region"       # UN M49 sub-region; auto-derived from COUNTRY_COL if absent/blank
-CG_COL      = "clonal_group" # clonal-group label used for geo panel c
+CG_COL      = "clonal_group" # clonal-group label (sampling table only)
 
 MIN_N_PER_GROUP = 10         # a region x period (or country x period) cell is only
                              # drawn where it has at least this many genomes
@@ -1222,7 +1202,7 @@ GEO_DRUG_CLASS_COLORS = {
     "Aminoglycoside":                 "#CC79A7",  # reddish purple
 }
 
-TOP_N_CG_GEO = 18   # clonal groups shown individually in geo panel c (rest -> "Others")
+TOP_N_CG_GEO = 18   # sequence types shown individually in geo panel c (rest -> "Others")
 
 # Virulence gene clusters (label, vir__ boolean column) for the CI / country /
 # region virulence figures. Matches the vir__ columns made in load_data().
@@ -1411,39 +1391,56 @@ def fig_geo_b_arg_count(df):
 
 
 # ======================================================================
-# GEO PANEL c : clonal-group composition by sub-region
+# GEO PANEL c : sequence-type composition by sub-region
 # ======================================================================
-def _cg_group_tag(df, cg):
+def _standardise_st(v):
+    """39 / '39.0' / 'ST39' -> 'ST39'; missing, '-' or 'nan' -> NaN."""
+    if pd.isna(v):
+        return np.nan
+    s = str(v).strip()
+    if s in ("", "-", "nan", "NaN", "None"):
+        return np.nan
+    s = re.sub(r"\.0$", "", s)
+    return s if s.upper().startswith("ST") else f"ST{s}"
+
+
+def _st_group_tag(df, st):
     """MDR-associated / HV-associated / other, from is_MDR_ST / is_HV_ST."""
-    rows = df[df[CG_COL] == cg]
+    rows = df[df["st_label"] == st]
     is_mdr = rows["is_MDR_ST"].astype(str).str.strip().str.lower().isin({"true", "1", "yes"}).any()
     is_hv = rows["is_HV_ST"].astype(str).str.strip().str.lower().isin({"true", "1", "yes"}).any()
     if is_mdr:
-        return "MDR-associated CG"
+        return "MDR-associated ST"
     if is_hv:
-        return "HV-associated CG"
-    return "other CG"
+        return "HV-associated ST"
+    return "other ST"
 
 
 def fig_geo_c_cg_composition(df, top_n=TOP_N_CG_GEO):
-    log("\n=== Geo c: clonal-group composition by sub-region ===")
-    if CG_COL not in df.columns:
-        log(f"  [skip] no '{CG_COL}' column")
+    log("\n=== Geo c: sequence-type composition by sub-region ===")
+    # Sequence types only (no manual clonal-group mapping), consistent with geo panel e.
+    if "ST_clean" not in df.columns:
+        log("  [skip] no 'ST_clean' column")
         return
-    sub = df[df[REGION_COL].isin(REGION_ORDER) & df[CG_COL].notna()].copy()
-    sub = sub[sub[CG_COL].astype(str).str.strip().ne("Unassigned")]
+    sub = df[df[REGION_COL].isin(REGION_ORDER)].copy()
+    sub["st_label"] = sub["ST_clean"].apply(_standardise_st)
     if sub.empty:
-        log("  [skip] no clonal-group data after filtering")
+        log("  [skip] no genomes in the listed sub-regions")
         return
+    n_no_st = int(sub["st_label"].isna().sum())
+    if n_no_st:
+        log(f"  {n_no_st} genome(s) have no ST call; they are grouped under 'Others'")
 
-    # top-N CGs overall; everything else -> "Others"; order MDR -> other -> HV
-    cg_counts = sub[CG_COL].value_counts()
-    top_cgs = cg_counts.head(top_n).index.tolist()
-    tags = {cg: _cg_group_tag(sub, cg) for cg in top_cgs}
-    rank = {"MDR-associated CG": 0, "other CG": 1, "HV-associated CG": 2}
+    # top-N STs overall; everything else (and ST-less genomes) -> "Others"; order MDR -> other -> HV
+    st_counts = sub["st_label"].value_counts()
+    top_cgs = st_counts.head(top_n).index.tolist()
+    tags = {cg: _st_group_tag(sub, cg) for cg in top_cgs}
+    rank = {"MDR-associated ST": 0, "other ST": 1, "HV-associated ST": 2}
+    cg_counts = st_counts
     ordered = sorted(top_cgs, key=lambda cg: (rank[tags[cg]], -cg_counts[cg]))
+    log(f"  STs shown individually ({len(ordered)}): {ordered}")
 
-    sub["cg_bucket"] = np.where(sub[CG_COL].isin(ordered), sub[CG_COL], "Others")
+    sub["cg_bucket"] = np.where(sub["st_label"].isin(ordered), sub["st_label"], "Others")
     tab = pd.crosstab(sub[REGION_COL], sub["cg_bucket"]).reindex(REGION_ORDER, fill_value=0)
     prop = tab.div(tab.sum(axis=1), axis=0) * 100
     region_n = tab.sum(axis=1)
@@ -1453,7 +1450,7 @@ def fig_geo_c_cg_composition(df, top_n=TOP_N_CG_GEO):
     cg_color = {cg: colors[i] for i, cg in enumerate(ordered)}
     cg_color["Others"] = (0.83, 0.83, 0.83)
 
-    log("CG composition (%) by sub-region:")
+    log("ST composition (%) by sub-region:")
     log(prop.reindex(columns=stack_order, fill_value=0).round(1).to_string())
 
     fig, ax = plt.subplots(figsize=(11, 5.6))
@@ -1462,7 +1459,7 @@ def fig_geo_c_cg_composition(df, top_n=TOP_N_CG_GEO):
     for cg in stack_order:
         vals = prop.get(cg, pd.Series(0, index=REGION_ORDER)).reindex(REGION_ORDER, fill_value=0).values
         ax.barh(yy, vals, left=left, color=cg_color[cg], edgecolor="white", linewidth=0.3,
-                label=cg)   # CG name only; category shown via brackets, not repeated text
+                label=cg)   # ST name only; category shown via brackets, not repeated text
         left += vals
 
     ax.set_yticks(yy)
@@ -1472,7 +1469,7 @@ def fig_geo_c_cg_composition(df, top_n=TOP_N_CG_GEO):
 
     # --- legend with CG names only, grouped by category using side brackets ---
     leg = ax.legend(bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=8.5, ncol=1,
-                    title="Clonal group", title_fontsize=10, borderaxespad=0.0)
+                    title="Sequence type", title_fontsize=10, borderaxespad=0.0)
 
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
@@ -1480,7 +1477,7 @@ def fig_geo_c_cg_composition(df, top_n=TOP_N_CG_GEO):
     text_by_label = {t.get_text(): t for t in leg.get_texts()}
 
     # contiguous category blocks among the ordered CGs (ordered is MDR -> other -> HV)
-    cat_short = {"MDR-associated CG": "MDR", "other CG": "Other", "HV-associated CG": "hvKp"}
+    cat_short = {"MDR-associated ST": "MDR", "other ST": "Other", "HV-associated ST": "hvKp"}
     groups = []
     for cg in ordered:
         s = cat_short[tags[cg]]
@@ -1603,8 +1600,12 @@ def carbapenemase_class_map(hamronization_path):
 
 
 def fig_geo_e_carbapenemase(df, hamronization_path, top_n_x=TOP_N_X_GEO_E):
-    log("\n=== Geo e: CG/ST x country dot-plot coloured by carbapenemase ===")
-    xcol = CG_COL if CG_COL in df.columns else "ST_clean"
+    log("\n=== Geo e: ST x country dot-plot coloured by carbapenemase ===")
+    # Sequence types only (no manual clonal-group mapping), so every lineage is
+    # shown under the same, consistent ST designation.
+    if "ST_clean" not in df.columns:
+        log("  [skip] no 'ST_clean' column")
+        return
     if COUNTRY_COL not in df.columns:
         log(f"  [skip] no '{COUNTRY_COL}' column")
         return
@@ -1614,16 +1615,33 @@ def fig_geo_e_carbapenemase(df, hamronization_path, top_n_x=TOP_N_X_GEO_E):
     sub["country_std"] = sub[COUNTRY_COL].apply(
         lambda c: "Unknown" if pd.isna(c) else str(c).split(":")[0].strip())
     sub = sub[sub["country_std"] != "Unknown"]
+
+    # standardise ST labels: "39.0" -> "ST39"; missing / '-' / 'nan' -> NaN
+    def _st_label(v):
+        if pd.isna(v):
+            return np.nan
+        s = str(v).strip()
+        if s in ("", "-", "nan", "NaN", "None"):
+            return np.nan
+        s = re.sub(r"\.0$", "", s)
+        return s if s.upper().startswith("ST") else f"ST{s}"
+
+    sub["st_label"] = sub["ST_clean"].apply(_st_label)
+    n_no_st = int(sub["st_label"].isna().sum())
+    if n_no_st:
+        log(f"  {n_no_st} genome(s) have no ST call; they are grouped under 'Other'")
+    sub["st_label"] = sub["st_label"].fillna("Other")
     if sub.empty:
         log("  [skip] nothing to plot after filtering")
         return
 
-    # x: top-N CG/ST by count, rest -> "Other"
-    x_counts = sub[xcol].astype(str).value_counts()
-    top_x = x_counts.head(top_n_x).index.tolist()
-    sub["x_bucket"] = np.where(sub[xcol].astype(str).isin(top_x), sub[xcol].astype(str), "Other")
+    # x: top-N STs by genome count, remaining STs -> "Other"
+    st_counts = sub.loc[sub["st_label"] != "Other", "st_label"].value_counts()
+    top_x = st_counts.head(top_n_x).index.tolist()
+    sub["x_bucket"] = np.where(sub["st_label"].isin(top_x), sub["st_label"], "Other")
     x_order = top_x + ["Other"]
     x_idx = {x: i for i, x in enumerate(x_order)}
+    log(f"  STs shown individually ({len(top_x)}): {top_x}")
 
     # y: countries grouped by region (region order; alpha within region)
     country_order, spans = [], []
@@ -1659,15 +1677,15 @@ def fig_geo_e_carbapenemase(df, hamronization_path, top_n_x=TOP_N_X_GEO_E):
     ax.set_ylim(-0.5, ny - 0.5)
     ax.invert_yaxis()                                   # first country at top
     ax.set_xticks(range(nx))
-    x_n = sub["x_bucket"].value_counts()                     # genomes per CG/ST column
+    x_n = sub["x_bucket"].value_counts()                # genomes per ST column
     ax.set_xticklabels([f"{xb} (n={int(x_n.get(xb, 0))})" for xb in x_order],
                        rotation=90, fontsize=12)
     ax.set_yticks(range(ny))
     ax.set_yticklabels(country_order, fontsize=12)
-    ax.set_xlabel("Clonal groups / sequence types", fontsize=15)
+    ax.set_xlabel("Sequence types (ST)", fontsize=15)
     ax.grid(True, color="0.9", lw=0.4, zorder=0)
 
-    # --- top marginal: genomes per CG/ST, stacked by carbapenemase ---
+    # --- top marginal: genomes per ST, stacked by carbapenemase ---
     topc = (pd.crosstab(sub["x_bucket"], sub["carb_class"])
               .reindex(index=x_order, columns=CARB_ORDER, fill_value=0))
     bottom = np.zeros(nx)
@@ -1690,7 +1708,6 @@ def fig_geo_e_carbapenemase(df, hamronization_path, top_n_x=TOP_N_X_GEO_E):
     ax_right.tick_params(labelleft=False, labelsize=10)
 
     # --- region brackets down the left side, grouping the countries ---
-    # labels are horizontal (left of the brackets) so short regions don't collide
     trans = ax.get_yaxis_transform()   # x in axes fraction, y in data coords
     for region, start, end in spans:
         ax.plot([-0.10, -0.13, -0.13, -0.10], [start - 0.4, start - 0.4, end - 0.6, end - 0.6],
@@ -1708,6 +1725,7 @@ def fig_geo_e_carbapenemase(df, hamronization_path, top_n_x=TOP_N_X_GEO_E):
     plt.close()
     log(f"  carbapenemase classes: "
         + ", ".join(f"{c}={int((sub['carb_class'] == c).sum())}" for c in CARB_ORDER))
+    
 # ======================================================================
 # VIRULENCE fig a (CI version): gene-cluster carriage by period + Wilson CI
 # ======================================================================
@@ -1769,135 +1787,6 @@ def fig_vir_a_ci(df):
     ax.legend(title="Time period", title_fontsize=15, fontsize=14, loc="lower right")
     plt.tight_layout()
     plt.savefig(f"{OUT_DIR}/vir_a_gene_cluster_carriage_CI.png", dpi=600, bbox_inches="tight")
-    plt.close()
-
-
-# ======================================================================
-# VIRULENCE within-country trends: aerobactin carriage + mean virulence score
-# ======================================================================
-def fig_vir_within_country_trends(df, carriage_col="vir__Iuc", carriage_label="Aerobactin",
-                                  min_n=MIN_N_PER_GROUP):
-    log(f"\n=== Virulence within-country trends: {carriage_label} carriage + virulence score ===")
-    if COUNTRY_COL not in df.columns:
-        log(f"  [skip] no '{COUNTRY_COL}' column")
-        return
-    work = df.copy()
-    work["country_std"] = work[COUNTRY_COL].apply(
-        lambda c: "Unknown" if pd.isna(c) else str(c).split(":")[0].strip())
-
-    # countries with >= min_n in at least one period
-    cp = work.groupby(["country_std", "period"]).size().unstack(fill_value=0).reindex(columns=PERIOD_ORDER, fill_value=0)
-    keep = [c for c in cp.index if c != "Unknown" and (cp.loc[c] >= min_n).any()]
-    keep = sorted(keep)
-    if not keep:
-        log(f"  [skip] no country reaches n>={min_n} in any period")
-        return
-    log(f"  countries shown (n>={min_n} in >=1 period): {keep}")
-
-    colors = get_qualitative_colors(len(keep))
-    x = np.arange(len(PERIOD_ORDER))
-
-    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
-    for ci, country in enumerate(keep):
-        sub = work[work["country_std"] == country]
-        marker = _COUNTRY_MARKERS[ci % len(_COUNTRY_MARKERS)]
-
-        # left: carriage (Wilson CI)
-        xs, ys, los, his = [], [], [], []
-        for pi, p in enumerate(PERIOD_ORDER):
-            d = sub.loc[sub["period"] == p, carriage_col]
-            n = int(d.notna().sum())
-            if n < min_n:
-                continue
-            est, lo, hi = wilson_ci(int(d.sum()), n)
-            xs.append(pi); ys.append(est); los.append(est - lo); his.append(hi - est)
-        if xs:
-            axes[0].errorbar(xs, ys, yerr=[los, his], marker=marker, color=colors[ci],
-                             lw=1.6, capsize=2, label=country)
-
-        # right: mean virulence score (normal CI)
-        xs, ys, los, his = [], [], [], []
-        for pi, p in enumerate(PERIOD_ORDER):
-            vals = sub.loc[sub["period"] == p, "virulence_score"].dropna().values
-            if len(vals) < min_n:
-                continue
-            m, lo, hi = mean_ci(vals)
-            xs.append(pi); ys.append(m); los.append(m - lo); his.append(hi - m)
-        if xs:
-            axes[1].errorbar(xs, ys, yerr=[los, his], marker=marker, color=colors[ci],
-                             lw=1.6, capsize=2, label=country)
-
-    for ax in axes:
-        ax.set_xticks(x)
-        ax.set_xticklabels(PERIOD_ORDER)
-    axes[0].set_title(f"{carriage_label} carriage", fontweight="bold")
-    axes[0].set_ylabel("Carriage rate (95% CI)")
-    axes[0].set_ylim(0, 1)
-    axes[1].set_title("Virulence score (mean)", fontweight="bold")
-    axes[1].set_ylabel("Mean virulence score (95% CI)")
-    axes[1].set_ylim(bottom=0)
-    axes[1].legend(title=f"Country (shown where n>={min_n}/period)", fontsize=9,
-                   loc="upper left")
-    plt.tight_layout()
-    plt.savefig(f"{OUT_DIR}/vir_within_country_trends.png", dpi=600, bbox_inches="tight")
-    plt.close()
-
-
-# ======================================================================
-# VIRULENCE by region x period: aerobactin, rmpADC carriage + virulence score
-# ======================================================================
-def fig_vir_by_region_period(df, min_n=MIN_N_PER_GROUP):
-    log("\n=== Virulence by region x period: aerobactin, rmpADC, virulence score ===")
-    sub = df[df[REGION_COL].isin(REGION_ORDER)]
-    panels = [
-        ("Aerobactin carriage", "vir__Iuc", "carriage"),
-        ("rmpADC carriage",     "vir__Rmp", "carriage"),
-        ("Virulence score (mean)", "virulence_score", "score"),
-    ]
-
-    fig, axes = plt.subplots(1, 3, figsize=(16, 5.6))
-    x = np.arange(len(PERIOD_ORDER))
-    w = 0.8 / len(REGION_ORDER)
-
-    for ax, (title, col, kind) in zip(axes, panels):
-        for ri, region in enumerate(REGION_ORDER):
-            rsub = sub[sub[REGION_COL] == region]
-            ys, los, his, xpos, labels = [], [], [], [], []
-            for pi, p in enumerate(PERIOD_ORDER):
-                d = rsub[rsub["period"] == p]
-                if kind == "carriage":
-                    n = int(d[col].notna().sum())
-                    if n < min_n:
-                        continue
-                    est, lo, hi = wilson_ci(int(d[col].sum()), n)
-                else:
-                    vals = d[col].dropna().values
-                    n = len(vals)
-                    if n < min_n:
-                        continue
-                    est, lo, hi = mean_ci(vals)
-                xpos.append(pi + ri * w); ys.append(est)
-                los.append(est - lo); his.append(hi - est); labels.append(n)
-            if xpos:
-                bars = ax.bar(xpos, ys, width=w, color=REGION_COLORS[region],
-                              edgecolor="black", linewidth=0.3, label=region,
-                              yerr=[los, his], error_kw=dict(ecolor="black", lw=0.8, capsize=2))
-                for b, nlab in zip(bars, labels):
-                    ax.text(b.get_x() + b.get_width() / 2, b.get_height() + max(his) * 0.02 + 0.01,
-                            str(nlab), ha="center", va="bottom", fontsize=6.5)
-        ax.set_title(title, fontweight="bold")
-        ax.set_xticks(x + w * (len(REGION_ORDER) - 1) / 2)
-        ax.set_xticklabels(PERIOD_ORDER)
-        if kind == "carriage":
-            ax.set_ylabel("Carriage rate (95% CI)"); ax.set_ylim(0, 1)
-        else:
-            ax.set_ylabel("Mean virulence score (95% CI)"); ax.set_ylim(bottom=0)
-
-    axes[-1].legend(title="Region", fontsize=9, bbox_to_anchor=(1.01, 1), loc="upper left")
-    fig.text(0.5, -0.02, f"Bars shown only where region x period n >= {min_n}; "
-             f"number above each bar = n.", ha="center", fontsize=9, style="italic")
-    plt.tight_layout()
-    plt.savefig(f"{OUT_DIR}/vir_carriage_by_region_period.png", dpi=600, bbox_inches="tight")
     plt.close()
 
 
@@ -2301,7 +2190,7 @@ def fig_virulence_composite(filename="PANEL_virulence_composite.png"):
 
 
 def fig_geo_composite(filename="PANEL_geo_composite.png"):
-    """Figure-3 style: a) AMR score | b) ARG count | c) CG composition;
+    """Figure-3 style: a) AMR score | b) ARG count | c) ST composition;
     d) drug-class prevalence | e) carbapenemase by CG/ST x country."""
     log("\n=== Composite: geographic multi-panel (Figure 3 layout) ===")
     rows = [
@@ -2348,6 +2237,9 @@ def main():
 
     log(f"\nhAMRonization file: {HAMRONIZATION_FILE}")
     df, gene_class_map = attach_card_drug_classes(df, HAMRONIZATION_FILE)
+
+    # --- Gene x clonal-group heatmap (CARD drug classes) ---
+    fig_amr_f_gene_clone_heatmap(df, gene_class_map)
 
     # --- Virulence figure panels ---
     fig_vir_a_gene_clusters(df)
